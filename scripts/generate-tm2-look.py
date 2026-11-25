@@ -600,9 +600,11 @@ def build_plaza(size: int = 512):
     from PIL import Image
     img = Image.new("RGB", (size, size))
     px = img.load()
-    # Authored bright: raster lighting + Reinhard crush dark albedos.
-    road = (168, 156, 142)
-    road_grit = (150, 140, 128)
+    # Road is authored darker than the stone; a separate low-emissive
+    # material (below) is what lets it read as asphalt after Reinhard.
+    road = (96, 92, 88)
+    road_grit = (78, 76, 74)
+    road_hi = (114, 110, 106)
     stone_a = (214, 188, 160)
     stone_b = (200, 176, 150)
     stone_c = (228, 204, 176)
@@ -627,7 +629,8 @@ def build_plaza(size: int = 512):
             on_road = abs(x) <= road_half
             in_court = z > 11.5 and abs(x) < 8.5
             if on_road and not in_court:
-                base = road_grit if (0.6 * n + 0.4 * n2) < 0.4 else road
+                mix = 0.6 * n + 0.4 * n2
+                base = road_grit if mix < 0.35 else road_hi if mix > 0.65 else road
                 r, g, b = base
                 # Edge lines
                 if road_half - 0.18 < abs(x) <= road_half - 0.04:
@@ -672,14 +675,12 @@ def build_plaza(size: int = 512):
     img.save(png, optimize=True)
     print("wrote", png)
 
-    # A 40x40 y-up quad, UV 0-1 so the painted street layout maps once.
+    # One 40x40 UV map. The road is a second, slightly raised strip with a
+    # dimmer emissive so it reads as asphalt instead of sharing the pale
+    # plaza lift.
     doc = new_doc("Screech TM2 plaza")
     blob = bytearray()
     half = 20.0
-    positions = [(-half, 0.0, -half), (half, 0.0, -half), (half, 0.0, half), (-half, 0.0, half)]
-    normals = [(0.0, 1.0, 0.0)] * 4
-    uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-    indices = [(0,), (1,), (2,), (0,), (2,), (3,)]
 
     def acc(values, packing, kind, bounds=False):
         while len(blob) % 4:
@@ -700,28 +701,59 @@ def build_plaza(size: int = 512):
         doc["accessors"].append(item)
         return len(doc["accessors"]) - 1
 
+    def pbr(name, emissive):
+        doc["materials"].append(dict(
+            name=name,
+            emissiveFactor=emissive,
+            pbrMetallicRoughness=dict(
+                baseColorTexture=dict(index=0),
+                baseColorFactor=[1, 1, 1, 1],
+                metallicFactor=0.0,
+                roughnessFactor=0.95,
+            ),
+        ))
+        return len(doc["materials"]) - 1
+
+    def quad(corners_xyz_uv, material):
+        pos, nrm, uv = [], [], []
+        for (x, y, z, u, v) in corners_xyz_uv:
+            pos.append((x, y, z))
+            nrm.append((0.0, 1.0, 0.0))
+            uv.append((u, v))
+        idx = [(0,), (1,), (2,), (0,), (2,), (3,)]
+        doc["meshes"][0]["primitives"].append(dict(
+            material=material,
+            indices=acc(idx, "H", "SCALAR"),
+            attributes=dict(
+                POSITION=acc(pos, "3f", "VEC3", True),
+                NORMAL=acc(nrm, "3f", "VEC3"),
+                TEXCOORD_0=acc(uv, "2f", "VEC2"),
+            ),
+        ))
+
+    def uv_for(x, z):
+        return ((x + half) / (2 * half), (z + half) / (2 * half))
+
     doc["images"] = [dict(uri="arena-plaza.png", mimeType="image/png", name="plaza")]
     doc["samplers"] = [dict(magFilter=9728, minFilter=9728, wrapS=10497, wrapT=10497)]  # nearest, repeat
     doc["textures"] = [dict(sampler=0, source=0)]
-    doc["materials"].append(dict(
-        name="street and plaza",
-        emissiveFactor=[0.22, 0.18, 0.14],
-        pbrMetallicRoughness=dict(
-            baseColorTexture=dict(index=0),
-            baseColorFactor=[1, 1, 1, 1],
-            metallicFactor=0.0,
-            roughnessFactor=0.95,
-        ),
-    ))
-    doc["meshes"][0]["primitives"].append(dict(
-        material=0,
-        indices=acc(indices, "H", "SCALAR"),
-        attributes=dict(
-            POSITION=acc(positions, "3f", "VEC3", True),
-            NORMAL=acc(normals, "3f", "VEC3"),
-            TEXCOORD_0=acc(uvs, "2f", "VEC2"),
-        ),
-    ))
+    stone = pbr("plaza stone", [0.22, 0.18, 0.14])
+    asphalt = pbr("asphalt road", [0.045, 0.045, 0.042])
+
+    quad(
+        [(-half, 0.0, -half, 0.0, 0.0), (half, 0.0, -half, 1.0, 0.0),
+         (half, 0.0, half, 1.0, 1.0), (-half, 0.0, half, 0.0, 1.0)],
+        stone,
+    )
+    # Road band only, up to the monument forecourt.
+    rx, z0, z1, y = 3.6, -half, 11.5, 0.004
+    u0, v0 = uv_for(-rx, z0)
+    u1, v1 = uv_for(rx, z1)
+    quad(
+        [(-rx, y, z0, u0, v0), (rx, y, z0, u1, v0),
+         (rx, y, z1, u1, v1), (-rx, y, z1, u0, v1)],
+        asphalt,
+    )
     write_gltf(doc, blob, DATA / "arena-plaza.gltf")
     print("wrote", DATA / "arena-plaza.gltf")
 
