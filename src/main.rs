@@ -1,5 +1,6 @@
 mod combat;
 mod config;
+mod hud;
 
 use std::{f32::consts, fs, mem, ops, path::PathBuf, time};
 
@@ -164,7 +165,7 @@ struct Game {
     smoke_frames_left: Option<u32>,
     /// When set (and smoke is not), settle then exit so a wrapper can grab the frame.
     screenshot_frames_left: Option<u32>,
-    /// Hide the engine debug side panel; keep combat HUD lines only.
+    /// Hide the engine debug side panel; the TM2 HUD still draws over the arena.
     screenshot_mode: bool,
     /// When set, the frame camera uses this instead of `cam_config` (official shots).
     screenshot_camera: Option<config::Camera>,
@@ -989,6 +990,35 @@ impl Game {
         Ok(winit::event_loop::ControlFlow::Poll)
     }
 
+    fn hud_frame(&self) -> hud::Frame {
+        let transform = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        let pos = glam::Vec3::from(transform.position);
+        let forward = glam::Quat::from(transform.orientation) * glam::Vec3::Z;
+        let opponent = self
+            .engine
+            .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown);
+        let opponent_pos = glam::Vec3::from(opponent.position);
+        hud::Frame {
+            player_x: pos.x,
+            player_z: pos.z,
+            player_forward_x: forward.x,
+            player_forward_z: forward.z,
+            opponent_alive: !self.opponent.combat.destroyed(),
+            opponent_hp: self.opponent.combat.hp,
+            opponent_max_hp: OPPONENT_MAX_HP,
+            opponent_x: opponent_pos.x,
+            opponent_z: opponent_pos.z,
+            charge: self.charge,
+            pad_x: CHARGE_PAD[0],
+            pad_z: CHARGE_PAD[2],
+            landmark_x: 0.0,
+            landmark_z: 16.5,
+        }
+    }
+
     fn populate_combat_hud(&mut self, ui: &mut egui::Ui) {
         ui.heading("SCREECH");
         if self.opponent.combat.destroyed() {
@@ -1103,30 +1133,22 @@ impl Game {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let egui_context = self.egui_state.egui_ctx().clone();
         let screenshot_mode = self.screenshot_mode;
+        let hud_frame = self.hud_frame();
         let egui_output = egui_context.run_ui(raw_input, |egui_ctx| {
-            if screenshot_mode {
-                // Combat HUD only: the Camera / Dynamics / Objects debug
-                // side panel would hide the arena in the official shots.
-                egui::Area::new(egui::Id::new("combat-hud"))
-                    .fixed_pos(egui::pos2(16.0, 16.0))
-                    .order(egui::Order::Foreground)
-                    .show(egui_ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_rgba_unmultiplied(16, 16, 20, 200))
-                            .inner_margin(egui::Margin::same(10))
-                            .corner_radius(6.0)
-                            .show(ui, |ui| {
-                                ui.set_max_width(380.0);
-                                self.populate_combat_hud(ui);
-                            });
-                    });
-            } else {
+            if !screenshot_mode {
                 let frame = egui::Frame::side_top_panel(&egui_ctx.global_style())
                     .fill(egui::Color32::from_gray(24));
                 egui::Panel::right("engine")
                     .frame(frame)
                     .show_inside(egui_ctx, |ui| self.populate_hud(ui));
             }
+            // Draw into the remaining arena view so the debug panel does not
+            // cover the radar or the weapon / turbo readouts.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show_inside(egui_ctx, |ui| {
+                    hud::draw(ui, &hud_frame);
+                });
         });
 
         self.egui_state
