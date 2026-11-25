@@ -68,7 +68,7 @@ mod tests {
 
 /// One optional overcharge per arena. Pickup and firing are separate so an
 /// already spawned projectile keeps its original damage.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChargePad {
     #[default]
     Available,
