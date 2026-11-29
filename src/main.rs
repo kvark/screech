@@ -1,5 +1,6 @@
 mod combat;
 mod config;
+mod drive_input;
 
 use std::{f32::consts, fs, mem, ops, path::PathBuf, time};
 
@@ -99,6 +100,7 @@ struct Game {
     // game data
     _ground_handle: blade_engine::ObjectHandle,
     vehicle: Vehicle,
+    drive_input: drive_input::DriveInput,
     opponent: Opponent,
     projectiles: Vec<Projectile>,
     cam_config: config::Camera,
@@ -429,6 +431,7 @@ impl Game {
             egui_viewport_id,
             _ground_handle: ground_handle,
             vehicle,
+            drive_input: drive_input::DriveInput::default(),
             opponent,
             projectiles: Vec::new(),
             cam_config,
@@ -496,9 +499,14 @@ impl Game {
         self.vehicle.wheels = wheels;
     }
 
-    fn restart_arena(&mut self) {
+    fn clear_drive_input(&mut self) {
+        self.drive_input.clear();
         self.set_velocity(0.0);
         self.set_steering(0.0);
+    }
+
+    fn restart_arena(&mut self) {
+        self.clear_drive_input();
         for projectile in self.projectiles.drain(..) {
             self.engine.remove_object(projectile.handle);
         }
@@ -683,23 +691,36 @@ impl Game {
         if response.repaint {
             self.window.request_redraw();
         }
-        // Key releases and focus loss must stop the motors even when a HUD
-        // widget consumes input. Otherwise alt-tabbing can leave throttle held.
+        // Focus changes and key-up must reach the driving controls even if a
+        // HUD widget consumes the event. Do not start driving from HUD input.
         if matches!(event, winit::event::WindowEvent::Focused(false)) {
-            self.set_velocity(0.0);
-            self.set_steering(0.0);
+            self.clear_drive_input();
         }
-        let is_release = matches!(
-            event,
-            winit::event::WindowEvent::KeyboardInput {
-                event: winit::event::KeyEvent {
-                    state: winit::event::ElementState::Released,
+        if let winit::event::WindowEvent::KeyboardInput {
+            event:
+                winit::event::KeyEvent {
+                    physical_key: winit::keyboard::PhysicalKey::Code(key),
+                    state,
+                    repeat,
                     ..
                 },
-                ..
+            is_synthetic,
+            ..
+        } = *event
+            && let Some(axis) = drive_input::Axis::for_key(key)
+        {
+            let pressed = state == winit::event::ElementState::Pressed;
+            if (!pressed || !(response.consumed || is_synthetic || repeat))
+                && let Some(value) = self.drive_input.update(key, axis, pressed)
+            {
+                match axis {
+                    drive_input::Axis::Throttle => self.set_velocity(value),
+                    drive_input::Axis::Steering => self.set_steering(value),
+                }
             }
-        );
-        if response.consumed && !is_release {
+            return Ok(winit::event_loop::ControlFlow::Poll);
+        }
+        if response.consumed {
             return Ok(winit::event_loop::ControlFlow::Poll);
         }
 
@@ -715,18 +736,6 @@ impl Game {
             } => match key_code {
                 winit::keyboard::KeyCode::Escape => {
                     return Err(QuitEvent);
-                }
-                winit::keyboard::KeyCode::ArrowUp | winit::keyboard::KeyCode::KeyW => {
-                    self.set_velocity(100.0);
-                }
-                winit::keyboard::KeyCode::ArrowDown | winit::keyboard::KeyCode::KeyS => {
-                    self.set_velocity(-20.0);
-                }
-                winit::keyboard::KeyCode::ArrowLeft | winit::keyboard::KeyCode::KeyA => {
-                    self.set_steering(1.0);
-                }
-                winit::keyboard::KeyCode::ArrowRight | winit::keyboard::KeyCode::KeyD => {
-                    self.set_steering(-1.0);
                 }
                 winit::keyboard::KeyCode::Comma => {
                     let transform = self.engine.get_object_transform(
@@ -767,29 +776,6 @@ impl Game {
                 }
                 winit::keyboard::KeyCode::KeyF => {
                     self.fire_projectile();
-                }
-                _ => {}
-            },
-            winit::event::WindowEvent::KeyboardInput {
-                event:
-                    winit::event::KeyEvent {
-                        physical_key: winit::keyboard::PhysicalKey::Code(key_code),
-                        state: winit::event::ElementState::Released,
-                        ..
-                    },
-                ..
-            } => match key_code {
-                winit::keyboard::KeyCode::ArrowUp
-                | winit::keyboard::KeyCode::KeyW
-                | winit::keyboard::KeyCode::ArrowDown
-                | winit::keyboard::KeyCode::KeyS => {
-                    self.set_velocity(0.0);
-                }
-                winit::keyboard::KeyCode::ArrowLeft
-                | winit::keyboard::KeyCode::KeyA
-                | winit::keyboard::KeyCode::ArrowRight
-                | winit::keyboard::KeyCode::KeyD => {
-                    self.set_steering(0.0);
                 }
                 _ => {}
             },
