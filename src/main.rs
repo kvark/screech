@@ -130,7 +130,7 @@ fn projectile_object_config() -> blade_engine::config::Object {
                 radius: PROJECTILE_RADIUS,
             },
             friction: 0.05,
-            restitution: 0.35,
+            restitution: 0.0,
             pos: [0.0; 3].into(),
             rot: [0.0; 3].into(),
         }],
