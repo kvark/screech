@@ -248,7 +248,7 @@ def palette(team, state):
     t = TEAMS[team]
     paint, accent, trim = t["paint"], t["accent"], t["trim"]
     if state == "dented":
-        paint = tuple(v * 0.62 for v in paint)
+        paint = tuple(v * 0.5 for v in paint)
     if state == "wrecked":
         paint, accent, trim = burnt(paint), burnt(accent, 0.05), burnt(trim, 0.06)
     live = state != "wrecked"
@@ -262,6 +262,7 @@ def palette(team, state):
         "glass": dict(color=(0.12, 0.30, 0.44) if live else (0.02, 0.025, 0.03), metal=0.6, rough=0.12),
         "headlight": dict(color=(1.0, 0.92, 0.55), emissive=(1.0, 0.85, 0.35) if live else (0, 0, 0), metal=0.0, rough=0.2),
         "taillight": dict(color=(0.9, 0.05, 0.03), emissive=(0.8, 0.04, 0.02) if live else (0, 0, 0), metal=0.0, rough=0.3),
+        "primer": dict(color=(0.30, 0.29, 0.27), metal=0.1, rough=0.9),
         "scuff": dict(color=(0.045, 0.04, 0.04), metal=0.0, rough=0.9),
         "ember": dict(color=(1.0, 0.35, 0.05), emissive=(1.2, 0.3, 0.02), metal=0.0, rough=0.9),
         "flame": dict(color=(1.0, 0.45, 0.05), emissive=(1.7, 0.4, 0.02), metal=0.0, rough=0.9),
@@ -278,7 +279,7 @@ def palette(team, state):
 def deform_fn(state, kind):
     if state == "clean":
         return lambda p: p
-    k = 1.9 if state == "dented" else 2.8
+    k = 3.0 if state == "dented" else 3.6
     side_y = 0.1 if kind == "muscle" else 0.3
     roof_y = 0.5 if kind == "muscle" else 0.7
     def f(p):
@@ -351,7 +352,10 @@ def muscle(m: Model, team: str, state: str, rng):
             m.body("paint", box(sx * 0.64, 0.235, wz, 0.30, 0.06, 0.66))
             m.body("paint", box(sx * 0.77, 0.14, wz, 0.05, 0.22, 0.66))
     # bumpers, grille and skid plates
-    if not wrecked:
+    if state == "dented":
+        # bumper sagging on one side, grille gone
+        m.body("steel", rot(box(-0.2, -0.1, 1.33, 0.85, 0.20, 0.14), "z", math.radians(-7), (-0.2, -0.1, 1.33)))
+    elif not wrecked:
         m.body("steel", box(0, -0.08, 1.33, 1.26, 0.20, 0.14))
         m.body("dark", box(0, 0.0, 1.405, 0.7, 0.07, 0.03))
     else:
@@ -361,6 +365,8 @@ def muscle(m: Model, team: str, state: str, rng):
     m.body("dark", box(0, -0.22, 0.0, 1.0, 0.04, 2.5))  # under-tray
     # side armor skirts + exhausts
     for sx in (-1, 1):
+        if state == "dented" and sx == 1:
+            continue  # skirt ripped off
         m.body("steel", box(sx * 0.605, -0.12, -0.05, 0.05, 0.14, 0.95))
         m.body("dark", box(sx * 0.63, -0.04, -0.05, 0.03, 0.05, 0.85))
         m.body("steel", cyl("z", (sx * 0.62, -0.20, -0.1), 0.045, 0.9, 8))
@@ -374,7 +380,8 @@ def muscle(m: Model, team: str, state: str, rng):
     for sx in (-1, 1):
         if not (wrecked and sx == 1):
             m.body("dark", box(sx * 0.4, 0.40, -1.12, 0.05, 0.22, 0.08))
-        m.body("accent", box(sx * 0.62, 0.52, -1.15, 0.04, 0.12, 0.34))
+        if not (state == "dented" and sx == -1):
+            m.body("accent", box(sx * 0.62, 0.52, -1.15, 0.04, 0.12, 0.34))
     wing = box(0, 0.52, -1.15, 1.2, 0.04, 0.32)
     m.body("trim", rot(wing, "z", math.radians(14), (0.4, 0.52, -1.15)) if wrecked else wing)
     # roof turret: pivot, body and twin barrels
@@ -382,10 +389,11 @@ def muscle(m: Model, team: str, state: str, rng):
     m.body("paint", box(0, 0.84, -0.3, 0.28, 0.12, 0.30))
     for sx in (-1, 1):
         barrel = cyl("z", (sx * 0.09, 0.86, 0.12), 0.045, 0.85, 8)
-        if wrecked and sx == 1:
-            barrel = rot(barrel, "x", math.radians(-25), (sx * 0.09, 0.86, -0.3))
+        if (wrecked or state == "dented") and sx == 1:
+            barrel = rot(barrel, "x", math.radians(-25 if wrecked else -12), (sx * 0.09, 0.86, -0.3))
         m.body("dark", barrel)
-        m.body("steel", cyl("z", (sx * 0.09, 0.86, 0.56), 0.06, 0.08, 8))
+        if not (state == "dented" and sx == 1):
+            m.body("steel", cyl("z", (sx * 0.09, 0.86, 0.56), 0.06, 0.08, 8))
     # livery: twin stripes on hood/roof/trunk, door stripe band and numerals
     m.body("accent", top_decal(tub, 0.20, 0.30, -1.30, -0.64))
     m.body("accent", top_decal(tub, -0.30, -0.20, -1.30, -0.64))
@@ -415,6 +423,10 @@ def muscle(m: Model, team: str, state: str, rng):
         scuffs(m, rng, 18 if state == "dented" else 28, tub, (-1.1, 0.25), (-0.12, 0.24))
         if state == "dented":
             m.body("scuff", top_decal(hood, -0.1, 0.1, 0.4, 1.0, off=0.014))
+            # mismatched grey replacement panels read at play distance
+            m.body("primer", top_decal(hood, -0.48, -0.04, 0.45, 1.15, off=0.02))
+            m.body("primer", side_decal(tub, 1, -0.75, -0.05, -0.12, 0.26, off=0.016))
+            m.body("primer", side_decal(tub, -1, 0.0, 0.34, -0.12, 0.28, off=0.016))
         else:
             for sx in (-1, 1):
                 m.body("soot", side_decal(tub, sx, -1.2, 0.3, 0.0, 0.3, off=0.013, step=0.2))
@@ -456,12 +468,17 @@ def van(m: Model, team: str, state: str, rng):
         if not (wrecked and sx == 1):
             m.body("dark", box(sx * 0.605, 0.32, -0.55, 0.05, 0.50, 1.2))
         m.body("steel", box(sx * 0.60, 0.1, 0.55, 0.04, 0.12, 0.7))
-        m.body("dark", box(sx * 0.31, 0.805, -0.65, 0.42, 0.04, 1.15))
+        if not (state == "dented" and sx == -1):
+            m.body("dark", box(sx * 0.31, 0.805, -0.65, 0.42, 0.04, 1.15))  # roof plates
         m.body("steel", box(sx * 0.595, 0.58, 0.45, 0.03, 0.2, 0.22))  # side window bars
-        m.body("steel", cyl("y", (sx * 0.52, 0.5, 0.02), 0.045, 0.95, 8))  # exhaust stacks
+        if not (state == "dented" and sx == 1):
+            m.body("steel", cyl("y", (sx * 0.52, 0.5, 0.02), 0.045, 0.95, 8))  # exhaust stacks
         m.body("steel", box(sx * 0.58, 0.60, -0.0, 0.05, 0.08, 0.08))
-    if not wrecked:
+    if state == "dented":
+        m.body("steel", rot(prism_x([(1.30, -0.30), (1.30, 0.08), (1.52, -0.30)], -0.58, 0.2), "z", math.radians(8), (0, -0.1, 1.3)))
+    elif not wrecked:
         m.body("steel", prism_x([(1.30, -0.30), (1.30, 0.08), (1.52, -0.30)], -0.58, 0.58))
+    if not wrecked and state != "dented":
         for sx in (-1, 0, 1):
             m.body("steel", box(sx * 0.35, 0.0, 1.38, 0.06, 0.18, 0.04))
         m.body("dark", box(0, 0.12, 1.31, 0.9, 0.05, 0.05))
@@ -513,6 +530,10 @@ def van(m: Model, team: str, state: str, rng):
         m.body("flame", pyramid((-0.18, 0.1, 1.2), 0.09, 0.26))
     if dented:
         scuffs(m, rng, 18 if state == "dented" else 28, cargo, (-1.1, -0.1), (-0.05, 0.7))
+        if state == "dented":
+            m.body("primer", side_decal(cargo, 1, -0.9, -0.2, 0.1, 0.7, off=0.07))
+            m.body("primer", side_decal(cab, -1, 0.2, 0.8, -0.1, 0.38, off=0.016))
+            m.body("primer", top_decal(hood, -0.3, 0.3, 0.95, 1.25, off=0.02))
         if state == "wrecked":
             for sx in (-1, 1):
                 m.body("soot", side_decal(cargo, sx, -1.2, 0.1, 0.0, 0.5, off=0.058, step=0.25))
