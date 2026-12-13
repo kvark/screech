@@ -431,6 +431,13 @@ def muscle(m: Model, team: str, state: str, rng):
             for sx in (-1, 1):
                 m.body("soot", side_decal(tub, sx, -1.2, 0.3, 0.0, 0.3, off=0.013, step=0.2))
             m.body("soot", top_decal(roof, -0.4, 0.4, -0.6, 0.0, off=0.012))
+            m.body("soot", top_decal(nose, -0.55, 0.55, 0.36, 1.25, off=0.012))
+            m.body("soot", top_decal(tub, -0.5, 0.5, -0.1, 0.34, off=0.012))
+            for sx in (-1, 1):  # blackened arches and fender tops
+                for wz in (0.7, -0.8):
+                    if not (sx == 1 and wz > 0):
+                        m.body("soot", box(sx * 0.64, 0.268, wz, 0.27, 0.012, 0.6))
+                m.body("soot", side_decal(nose, sx, 0.4, 1.25, -0.12, 0.08, off=0.012, step=0.2))
 
 def mirror_x_digits(text, au, av, an, w, h, t, thick):
     return number_tris(text, (0, 0, 0), au, av, an, w, h, t, thick)
@@ -538,12 +545,15 @@ def van(m: Model, team: str, state: str, rng):
             for sx in (-1, 1):
                 m.body("soot", side_decal(cargo, sx, -1.2, 0.1, 0.0, 0.5, off=0.058, step=0.25))
             m.body("soot", top_decal(roofc, -0.4, 0.4, 0.2, 0.6, off=0.012))
+            m.body("soot", top_decal(cab, -0.55, 0.55, 0.14, 0.94, off=0.012))
+            m.body("soot", top_decal(nose, -0.55, 0.55, 0.96, 1.3, off=0.012))
+            for sx in (-1, 1):
+                for wz in (0.7, -0.8):
+                    if not (sx == -1 and wz < 0):
+                        m.body("soot", box(sx * 0.64, 0.268, wz, 0.27, 0.012, 0.6))
+                m.body("soot", side_decal(cab, sx, 0.14, 0.94, -0.12, 0.3, off=0.012, step=0.2))
 
-def debris_and_scorch(m: Model, rng):
-    ring = [(math.cos(2 * math.pi * i / 24) * 0.95, math.sin(2 * math.pi * i / 24) * 1.7) for i in range(24)]
-    fan = [((0, GROUND + 0.006, 0.1), (a[0], GROUND + 0.006, a[1] + 0.1), (b[0], GROUND + 0.006, b[1] + 0.1))
-           for a, b in zip(ring, ring[1:] + ring[:1])]
-    m.loose("soot", orient_dir(fan, (0, 1, 0)))
+def scatter_debris(m: Model, rng):
     for _ in range(9):
         x, z = rng.uniform(-1.4, 1.4), rng.uniform(-2.0, 2.2)
         s = rng.uniform(0.06, 0.2)
@@ -557,7 +567,7 @@ def car(kind, team, state):
     rng = random.Random(f"{kind}-{team}-{state}")
     {"muscle": muscle, "van": van}[kind](m, team, state, rng)
     if state == "wrecked":
-        debris_and_scorch(m, rng)
+        scatter_debris(m, rng)
     return m
 
 def wheel():
