@@ -15,6 +15,11 @@ struct Wheel {
 
 struct Vehicle {
     body_handle: blade_engine::ObjectHandle,
+    /// Visual-only hull rigidly attached to the body, swapped as the car is damaged.
+    shell: blade_engine::ObjectHandle,
+    body: cars::Body,
+    damage: cars::Damage,
+    visual_pose: (glam::Vec3, glam::Vec3),
     jump_impulse: f32,
     roll_impulse: f32,
     wheels: Vec<Wheel>,
@@ -333,14 +338,20 @@ impl Game {
             &fs::read(data_path.join("raceFuture.ron")).expect("Unable to open the vehicle config"),
         )
         .expect("Unable to parse the vehicle config");
-        let mut veh_config = veh_config;
-        if let Some(body) = arg_value("--player-car").and_then(|name| cars::Body::parse(&name)) {
-            veh_config.body.visual.model =
-                cars::model_name(body, cars::Team::Blue, cars::Damage::Clean);
-        }
+        let player_body = car_body_arg("--player-car", cars::Body::Muscle);
+        let player_damage = arg_value("--player-hp")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map_or(cars::Damage::Clean, |hp| {
+                cars::Damage::from_hp(hp, OPPONENT_MAX_HP)
+            });
+        let visual_pose = (
+            glam::Vec3::from(veh_config.body.visual.pos),
+            glam::Vec3::from(veh_config.body.visual.rot),
+        );
+        // The physics body is invisible; a jointed shell carries the hull mesh.
         let body_config = blade_engine::config::Object {
             name: "vehicle/body".to_string(),
-            visuals: vec![veh_config.body.visual],
+            visuals: vec![],
             colliders: vec![veh_config.body.collider],
             additional_mass: None,
         };
@@ -354,10 +365,21 @@ impl Game {
                 },
                 blade_engine::DynamicInput::Full,
             ),
+            shell: Self::spawn_shell(
+                &mut engine,
+                spawn_pos,
+                player_body,
+                player_damage,
+                visual_pose,
+            ),
+            body: player_body,
+            damage: player_damage,
+            visual_pose,
             jump_impulse: veh_config.jump_impulse,
             roll_impulse: veh_config.roll_impulse,
             wheels: Vec::new(),
         };
+        Self::attach_shell(&mut engine, vehicle.body_handle, vehicle.shell);
         let wheel_config = blade_engine::config::Object {
             name: "vehicle/wheel".to_string(),
             visuals: vec![veh_config.wheel.visual],
@@ -576,6 +598,77 @@ impl Game {
         }
     }
 
+    fn spawn_shell(
+        engine: &mut blade_engine::Engine,
+        position: glam::Vec3,
+        body: cars::Body,
+        damage: cars::Damage,
+        visual_pose: (glam::Vec3, glam::Vec3),
+    ) -> blade_engine::ObjectHandle {
+        let config = blade_engine::config::Object {
+            name: "vehicle/shell".to_string(),
+            visuals: vec![blade_engine::config::Visual {
+                model: cars::model_name(body, cars::Team::Blue, damage),
+                pos: visual_pose.0.into(),
+                rot: visual_pose.1.into(),
+                ..Default::default()
+            }],
+            colliders: vec![],
+            // Nearly massless so the shell cannot disturb the vehicle dynamics.
+            additional_mass: Some(blade_engine::config::AdditionalMass {
+                density: 0.01,
+                shape: blade_engine::config::Shape::Ball { radius: 0.1 },
+            }),
+        };
+        engine.add_object(
+            &config,
+            blade_engine::Transform {
+                position: position.into(),
+                ..Default::default()
+            },
+            blade_engine::DynamicInput::Full,
+        )
+    }
+
+    fn attach_shell(
+        engine: &mut blade_engine::Engine,
+        body: blade_engine::ObjectHandle,
+        shell: blade_engine::ObjectHandle,
+    ) {
+        engine.add_joint(
+            body,
+            shell,
+            blade_engine::JointDesc {
+                is_hard: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Swap the player's hull mesh to a new damage state, keeping the pose.
+    fn set_player_damage(&mut self, damage: cars::Damage) {
+        if damage == self.vehicle.damage {
+            return;
+        }
+        let pose = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        self.engine.remove_object(self.vehicle.shell);
+        let shell = Self::spawn_shell(
+            &mut self.engine,
+            glam::Vec3::from(pose.position),
+            self.vehicle.body,
+            damage,
+            self.vehicle.visual_pose,
+        );
+        self.engine.teleport_object(shell, pose);
+        Self::attach_shell(&mut self.engine, self.vehicle.body_handle, shell);
+        self.vehicle.shell = shell;
+        self.vehicle.damage = damage;
+        log::info!("Player damage state: {damage:?}");
+    }
+
     fn set_velocity(&mut self, velocity: f32) {
         self.engine.wake_up(self.vehicle.body_handle);
         self.update_time();
@@ -633,6 +726,7 @@ impl Game {
             self.teleport_object_rel(wheel.object, &relative);
         }
         self.vehicle.wheels = wheels;
+        self.teleport_object_rel(self.vehicle.shell, &relative);
     }
 
     fn spawn_charge_pad(engine: &mut blade_engine::Engine) -> blade_engine::ObjectHandle {
@@ -686,6 +780,7 @@ impl Game {
             self.charge_pad_visual = Some(Self::spawn_charge_pad(&mut self.engine));
         }
         self.sync_opponent_damage();
+        self.set_player_damage(cars::Damage::Clean);
         self.teleport(self.spawn_pos);
         self.is_paused = false;
         self.last_camera_base_quat = glam::Quat::IDENTITY;
@@ -969,6 +1064,14 @@ impl Game {
                 }
                 winit::keyboard::KeyCode::KeyF => {
                     self.fire_projectile();
+                }
+                // Debug until the duel slice gives the player HP: cycle the hull's damage state.
+                winit::keyboard::KeyCode::KeyP => {
+                    self.set_player_damage(match self.vehicle.damage {
+                        cars::Damage::Clean => cars::Damage::Dented,
+                        cars::Damage::Dented => cars::Damage::Wrecked,
+                        cars::Damage::Wrecked => cars::Damage::Clean,
+                    });
                 }
                 _ => {}
             },

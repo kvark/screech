@@ -65,6 +65,7 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
 | `F` | Fire projectile |
 | `,` / `.` | Roll left / right |
 | R | Restart arena (restore target, clear shots, reset car) |
+| P | Debug: cycle the player car through clean / dented / wrecked hulls (`--player-hp N` starts in a given state) |
 | Esc | Quit |
 
 On-arena HUD (Twisted Metal 2-inspired): a green radar (player, target, charge pad, landmark), a high-contrast **SCREECH** title, an **Enemies: N** banner with target HP, large **weapon** damage (25, or 50 when overcharge is armed), and a **TURBO — unavailable** label — turbo is not implemented, so the HUD does not invent a number. Charge-pad prompts and restart hints use the same style. The right-side debug panel still has objective text, **Restart arena**, and camera/dynamics tweaks. Respawn only resets the car; Restart restores the entire encounter.
