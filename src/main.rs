@@ -2,6 +2,7 @@ mod cars;
 mod combat;
 mod config;
 mod hud;
+mod lamps;
 
 use std::{f32::consts, fs, mem, ops, path::PathBuf, time};
 
@@ -209,6 +210,7 @@ struct Game {
     projectiles: Vec<Projectile>,
     charge: combat::ChargePad,
     charge_pad_visual: Option<blade_engine::ObjectHandle>,
+    lamps: lamps::Lamps,
     cam_config: config::Camera,
     spawn_pos: glam::Vec3,
     /// When set, decrement each redraw and quit at 0 (CI / lavapipe smoke).
@@ -567,6 +569,8 @@ impl Game {
             std::env::var_os("SCREECH_SMOKE").is_some() || std::env::args().any(|a| a == "--smoke");
 
         let charge_pad_visual = Some(Self::spawn_charge_pad(&mut engine));
+        let lamps = lamps::Lamps::load(&mut engine, &data_path);
+        log::info!("City lamps: {}", lamps.count());
 
         Self {
             engine,
@@ -583,6 +587,7 @@ impl Game {
             projectiles: Vec::new(),
             charge: combat::ChargePad::default(),
             charge_pad_visual,
+            lamps,
             cam_config,
             spawn_pos,
             smoke_frames_left: smoke.then_some(SMOKE_FRAMES),
@@ -970,6 +975,12 @@ impl Game {
             self.update_projectiles(engine_dt);
             self.update_charge_pad();
         }
+        let focus = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        self.lamps
+            .update(&mut self.engine, glam::Vec3::from(focus.position));
     }
 
     fn on_event(
