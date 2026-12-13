@@ -21,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-Xvfb ":$DISPLAY_NUM" -screen 0 ${WIDTH}x${HEIGHT}x24 -ac +extension GLX +render -noreset >/tmp/screech-xvfb.log 2>&1 &
+Xvfb ":$DISPLAY_NUM" -screen 0 ${WIDTH}x${HEIGHT}x24 -ac +extension GLX +render -noreset >"$WORK/xvfb.log" 2>&1 &
 XVFB_PID=$!
 sleep 0.4
 
@@ -33,7 +33,7 @@ export VK_ICD_FILENAMES="$ICD"
 # Record the whole session so we can pick a frame before the window closes.
 ffmpeg -y -f x11grab -draw_mouse 0 -video_size ${WIDTH}x${HEIGHT} -framerate 15 -i "$DISPLAY" \
   -c:v libx264 -pix_fmt yuv420p -preset ultrafast -tune zerolatency \
-  "$WORK/session.mp4" >/tmp/screech-ffmpeg.log 2>&1 &
+  "$WORK/session.mp4" >"$WORK/ffmpeg.log" 2>&1 &
 FFMPEG_PID=$!
 sleep 0.3
 
@@ -48,18 +48,19 @@ FFMPEG_PID=
 
 if [[ ! -s "$WORK/session.mp4" ]]; then
   echo "capture failed: no video written" >&2
-  cat /tmp/screech-ffmpeg.log >&2 || true
+  cat "$WORK/ffmpeg.log" >&2 || true
   exit 1
 fi
 
 mkdir -p "$(dirname "$OUT")"
 # Try 1.2s before the end, then 0.4s, then the last frame.
-if ! ffmpeg -y -sseof -1.2 -i "$WORK/session.mp4" -frames:v 1 "$OUT" >/tmp/screech-ffmpeg-extract.log 2>&1; then
-  ffmpeg -y -sseof -0.4 -i "$WORK/session.mp4" -frames:v 1 "$OUT" >/tmp/screech-ffmpeg-extract.log 2>&1 || \
-  ffmpeg -y -i "$WORK/session.mp4" -update 1 "$OUT" >/tmp/screech-ffmpeg-extract.log 2>&1
+if ! ffmpeg -y -sseof -1.2 -i "$WORK/session.mp4" -frames:v 1 "$OUT" >"$WORK/ffmpeg-extract.log" 2>&1; then
+  ffmpeg -y -sseof -0.4 -i "$WORK/session.mp4" -frames:v 1 "$OUT" >"$WORK/ffmpeg-extract.log" 2>&1 || \
+  ffmpeg -y -i "$WORK/session.mp4" -update 1 "$OUT" >"$WORK/ffmpeg-extract.log" 2>&1
 fi
 
-# Keep a copy of the session for debugging if the still is tiny / empty.
-cp "$WORK/session.mp4" /tmp/screech-session.mp4
-echo "wrote $OUT ($(wc -c < "$OUT") bytes), video $(wc -c < /tmp/screech-session.mp4) bytes, game exit $GAME_STATUS"
+# Set SCREECH_KEEP_SESSION=<path.mp4> to keep the recording for debugging;
+# by default everything under $WORK (video and logs) is removed on exit.
+if [[ -n "${SCREECH_KEEP_SESSION:-}" ]]; then cp "$WORK/session.mp4" "$SCREECH_KEEP_SESSION"; fi
+echo "wrote $OUT ($(wc -c < "$OUT") bytes), video $(wc -c < "$WORK/session.mp4") bytes, game exit $GAME_STATUS"
 exit "$GAME_STATUS"
