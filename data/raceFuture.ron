@@ -1,9 +1,8 @@
 (
     body: (
         visual: (
-            model: "raceFuture-body.glb",
-            pos: (0, -0.3, 0.1),
-            rot: (0, 180, 0),
+            // Screech-built hull; swap via --player-car (see src/cars.rs).
+            model: "car-muscle-blue-clean.gltf",
         ),
         collider: (
             density: 100.0,
@@ -14,7 +13,9 @@
     ),
     wheel: (
         visual: (
-            model: "wheelRacing.glb",
+            model: "car-wheel.gltf",
+            // Outboard so the tires show beside the hull (visual only).
+            pos: (-0.12, 0, 0),
         ),
         collider: (
             density: 100.0,

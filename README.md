@@ -91,6 +91,7 @@ Workflow definition lives at `.github/workflows/ci.yml`. On PR/push to `main` it
 
 ## Layout
 
+- `src/cars.rs` - car body types, team liveries, HP damage states (meshes from `scripts/generate-cars.py`)
 - `src/main.rs`, `src/config.rs` — game loop and RON config types (from Blade vehicle example)
 - `data/` — level + vehicle assets (`level.ron`, `raceFuture.ron`, glTF/GLB, ground, projectile)
 
@@ -114,7 +115,7 @@ imitating specific characters, weapons, or levels.
 ## Credits
 
 - Engine: [Blade](https://github.com/kvark/blade) (MIT) — `blade-engine` / `blade-render` from git (main)
-- Vehicle example + assets (`raceFuture*`, `wheelRacing.glb`, `ground.*`, `orange_light_grid.png`) from Blade's `examples/vehicle` (MIT)
+- Vehicle example + assets (`raceFuture.ron`, `ground.*`, `orange_light_grid.png`) from Blade's `examples/vehicle` (MIT)
 - Render shaders via `blade_render::shader_dir()` (MIT, packaged in `blade-render`)
 
 ## Status

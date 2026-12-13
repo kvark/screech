@@ -1,3 +1,4 @@
+mod cars;
 mod combat;
 mod config;
 mod hud;
@@ -29,6 +30,8 @@ struct Projectile {
 struct Opponent {
     handle: blade_engine::ObjectHandle,
     combat: combat::Combat,
+    body: cars::Body,
+    damage: cars::Damage,
 }
 
 const PROJECTILE_SPEED: f32 = 45.0;
@@ -67,6 +70,25 @@ fn official_screenshot_camera() -> config::Camera {
         target: [0.0, 2.8, 6.0],
         fov: 1.25,
     }
+}
+
+/// Screenshot-only camera from `--camera distance,azimuth,altitude,tx,ty,tz,fov`.
+fn camera_override() -> Option<config::Camera> {
+    let values: Vec<f32> = arg_value("--camera")?
+        .split(',')
+        .map(|v| v.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let [distance, azimuth, altitude, tx, ty, tz, fov] = values[..] else {
+        return None;
+    };
+    Some(config::Camera {
+        distance,
+        azimuth,
+        altitude,
+        speed: 8.0,
+        target: [tx, ty, tz],
+        fov,
+    })
 }
 
 struct ScreenshotRequest {
@@ -116,16 +138,14 @@ fn projectile_object_config() -> blade_engine::config::Object {
     }
 }
 
-/// Parked dummy using the same raceFuture body mesh/collider as the player.
-fn opponent_object_config() -> blade_engine::config::Object {
+/// Visual-only lift so a parked car's tires touch the plaza (the collider is taller).
+const OPPONENT_VISUAL_LIFT: f32 = -0.6;
+
+/// Parked opponent: Screech-built hull in the red livery for its damage state.
+fn opponent_object_config(body: cars::Body, damage: cars::Damage) -> blade_engine::config::Object {
     blade_engine::config::Object {
         name: "opponent/body".to_string(),
-        visuals: vec![blade_engine::config::Visual {
-            model: "raceFuture-body.glb".to_string(),
-            pos: [0.0, -0.3, 0.1].into(),
-            rot: [0.0, 180.0, 0.0].into(),
-            ..Default::default()
-        }],
+        visuals: cars::static_visuals(body, cars::Team::Red, damage, OPPONENT_VISUAL_LIFT),
         colliders: vec![blade_engine::config::Collider {
             density: 100.0,
             // Taller than the visual mesh so forward shots at body height connect.
@@ -139,6 +159,31 @@ fn opponent_object_config() -> blade_engine::config::Object {
         }],
         additional_mass: None,
     }
+}
+
+/// Parked opponent pose: ahead of the player, facing back at them.
+fn opponent_transform() -> blade_engine::Transform {
+    blade_engine::Transform {
+        position: glam::Vec3::from(OPPONENT_SPAWN).into(),
+        orientation: glam::Quat::from_rotation_y(consts::PI).into(),
+    }
+}
+
+/// Value of a `--flag value` command-line pair.
+fn arg_value(flag: &str) -> Option<String> {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next();
+        }
+    }
+    None
+}
+
+fn car_body_arg(flag: &str, default: cars::Body) -> cars::Body {
+    arg_value(flag)
+        .and_then(|name| cars::Body::parse(&name))
+        .unwrap_or(default)
 }
 
 struct Game {
@@ -288,6 +333,11 @@ impl Game {
             &fs::read(data_path.join("raceFuture.ron")).expect("Unable to open the vehicle config"),
         )
         .expect("Unable to parse the vehicle config");
+        let mut veh_config = veh_config;
+        if let Some(body) = arg_value("--player-car").and_then(|name| cars::Body::parse(&name)) {
+            veh_config.body.visual.model =
+                cars::model_name(body, cars::Team::Blue, cars::Damage::Clean);
+        }
         let body_config = blade_engine::config::Object {
             name: "vehicle/body".to_string(),
             visuals: vec![veh_config.body.visual],
@@ -462,22 +512,24 @@ impl Game {
             }
         }
 
-        // Parked opponent mecho ahead of the player (+Z), reusing the raceFuture body.
+        // Parked opponent ahead of the player (+Z), facing back at them. Empty = parked.
+        let opponent_body = car_body_arg("--opponent-car", cars::Body::Van);
+        let mut combat = combat::Combat::default();
+        if let Some(hp) = arg_value("--opponent-hp").and_then(|v| v.parse::<f32>().ok()) {
+            combat.hp = hp.clamp(0.0, OPPONENT_MAX_HP);
+        }
+        let opponent_damage = cars::Damage::from_hp(combat.hp, OPPONENT_MAX_HP);
         let opponent_pos = glam::Vec3::from(OPPONENT_SPAWN);
-        // Face the player (180° yaw). Fixed / Empty = parked.
-        let opponent_orient = glam::Quat::from_rotation_y(consts::PI);
         let opponent_handle = engine.add_object(
-            &opponent_object_config(),
-            blade_engine::Transform {
-                position: opponent_pos.into(),
-                orientation: opponent_orient.into(),
-            },
+            &opponent_object_config(opponent_body, opponent_damage),
+            opponent_transform(),
             blade_engine::DynamicInput::Empty,
         );
-        engine.set_color_tint(opponent_handle, [0.95, 0.25, 0.2, 1.0]);
         let opponent = Opponent {
             handle: opponent_handle,
-            combat: combat::Combat::default(),
+            combat,
+            body: opponent_body,
+            damage: opponent_damage,
         };
         log::info!(
             "Spawned parked opponent at {:?} with {OPPONENT_MAX_HP} HP",
@@ -518,10 +570,9 @@ impl Game {
                 screenshot.as_ref().map(|_| SCREENSHOT_FRAMES)
             },
             screenshot_mode: screenshot.is_some() && !smoke,
-            screenshot_camera: screenshot
-                .as_ref()
-                .filter(|req| req.official)
-                .map(|_| official_screenshot_camera()),
+            screenshot_camera: screenshot.as_ref().and_then(|req| {
+                camera_override().or_else(|| req.official.then(official_screenshot_camera))
+            }),
         }
     }
 
@@ -634,8 +685,7 @@ impl Game {
         if self.charge_pad_visual.is_none() {
             self.charge_pad_visual = Some(Self::spawn_charge_pad(&mut self.engine));
         }
-        self.engine
-            .set_color_tint(self.opponent.handle, [0.95, 0.25, 0.2, 1.0]);
+        self.sync_opponent_damage();
         self.teleport(self.spawn_pos);
         self.is_paused = false;
         self.last_camera_base_quat = glam::Quat::IDENTITY;
@@ -730,19 +780,26 @@ impl Game {
             self.opponent.combat.hp,
             OPPONENT_MAX_HP
         );
-        if self.opponent.combat.hp <= 0.0 {
-            // Tint wrecked + stop further hits (body stays as a husk).
-            self.engine
-                .set_color_tint(self.opponent.handle, [0.15, 0.15, 0.15, 1.0]);
+        self.sync_opponent_damage();
+        if self.opponent.combat.destroyed() {
             log::info!("Opponent destroyed");
-        } else {
-            // Flash damage tint proportional to remaining HP.
-            let t = self.opponent.combat.hp / OPPONENT_MAX_HP;
-            self.engine.set_color_tint(
-                self.opponent.handle,
-                [0.95, 0.15 + 0.25 * t, 0.15 + 0.1 * t, 1.0],
-            );
         }
+    }
+
+    /// Swap the parked opponent's mesh to match its HP (clean, dented or wrecked).
+    fn sync_opponent_damage(&mut self) {
+        let damage = cars::Damage::from_hp(self.opponent.combat.hp, OPPONENT_MAX_HP);
+        if damage == self.opponent.damage {
+            return;
+        }
+        self.engine.remove_object(self.opponent.handle);
+        self.opponent.handle = self.engine.add_object(
+            &opponent_object_config(self.opponent.body, damage),
+            opponent_transform(),
+            blade_engine::DynamicInput::Empty,
+        );
+        self.opponent.damage = damage;
+        log::info!("Opponent damage state: {damage:?}");
     }
 
     fn update_projectiles(&mut self, dt: f32) {
