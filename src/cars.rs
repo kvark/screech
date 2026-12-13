@@ -52,7 +52,7 @@ pub enum Damage {
 }
 
 impl Damage {
-    /// Swap point: any hit dents the car, a quarter of the health or less wrecks it.
+    /// Swap point: any hit dents the car, 40% of the health or less wrecks it.
     pub fn from_hp(hp: f32, max_hp: f32) -> Self {
         let fraction = if max_hp > 0.0 { hp / max_hp } else { 0.0 };
         if fraction >= 0.9 {
