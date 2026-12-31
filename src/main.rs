@@ -1,3 +1,4 @@
+mod camera;
 mod cars;
 mod combat;
 mod config;
@@ -230,6 +231,8 @@ struct Game {
     charge_pad_visual: Option<blade_engine::ObjectHandle>,
     lamps: lamps::Lamps,
     vfx: vfx::Vfx,
+    spring_cam: camera::SpringCamera,
+    steer_input: f32,
     ram_cooldown: f32,
     cam_config: config::Camera,
     spawn_pos: glam::Vec3,
@@ -629,6 +632,8 @@ impl Game {
             charge_pad_visual,
             lamps,
             vfx,
+            spring_cam: camera::SpringCamera::default(),
+            steer_input: 0.0,
             ram_cooldown: 0.0,
             cam_config,
             spawn_pos,
@@ -730,6 +735,7 @@ impl Game {
     }
 
     fn set_steering(&mut self, angle_rad: f32) {
+        self.steer_input = angle_rad;
         self.update_time();
         for wheel in self.vehicle.wheels.iter() {
             if let Some(handle) = wheel.steer_joint {
@@ -918,6 +924,7 @@ impl Game {
         self.teleport(self.spawn_pos);
         self.is_paused = false;
         self.last_camera_base_quat = glam::Quat::IDENTITY;
+        self.spring_cam.snap(self.spawn_pos);
         self.last_physics_update = time::Instant::now();
         self.last_camera_update = self.last_physics_update;
         log::info!("Arena restarted: opponent HP {OPPONENT_MAX_HP}/{OPPONENT_MAX_HP}");
@@ -1007,6 +1014,9 @@ impl Game {
         if kind != weapons::WeaponKind::Cannon {
             self.vfx
                 .hit_sparks(&mut self.engine, origin + forward * 2.1, 14);
+            self.spring_cam.add_shake(0.18);
+        } else {
+            self.spring_cam.add_shake(0.06);
         }
         log::info!("Fired {} (mult={mult:.0}x)", kind.label());
     }
@@ -1204,7 +1214,9 @@ impl Game {
         smashed_props.sort_unstable();
         smashed_props.dedup();
         for idx in smashed_props {
-            self.props[idx].smash(&mut self.engine, &mut self.vfx);
+            if self.props[idx].smash(&mut self.engine, &mut self.vfx) {
+                self.spring_cam.add_shake(0.22);
+            }
         }
 
         if !damaged_by.is_empty() {
@@ -1268,6 +1280,7 @@ impl Game {
                 let mid = (p_pos + o_pos) * 0.5 + glam::Vec3::Y * 0.4;
                 self.vfx.hit_sparks(&mut self.engine, mid, 36);
                 self.vfx.spawn_debris(&mut self.engine, mid, 3);
+                self.spring_cam.add_shake(0.45);
                 self.apply_opponent_damage(dmg);
                 self.apply_player_damage(dmg * 0.5);
             }
@@ -1283,6 +1296,20 @@ impl Game {
             self.update_projectiles(engine_dt);
             self.update_charge_pad();
             self.update_pickups(engine_dt);
+            if self.steer_input.abs() > 0.05 {
+                let pose = self.engine.get_object_transform(
+                    self.vehicle.body_handle,
+                    blade_engine::Prediction::LastKnown,
+                );
+                let forward = glam::Quat::from(pose.orientation) * glam::Vec3::Z;
+                let (lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
+                let fwd_speed = glam::Vec3::from(lin).dot(forward);
+                let roll = camera::corner_roll_impulse(self.steer_input, fwd_speed, engine_dt);
+                if roll.abs() > 1e-4 {
+                    self.engine
+                        .apply_angular_impulse(self.vehicle.body_handle, (roll * forward).into());
+                }
+            }
             let player_pos = glam::Vec3::from(
                 self.engine
                     .get_object_transform(
@@ -1710,14 +1737,23 @@ impl Game {
             let cc = self.screenshot_camera.as_ref().unwrap_or(&self.cam_config);
             let smooth_t = (-camera_dt * cc.speed * validity).exp();
             let smooth_quat = base_quat.lerp(self.last_camera_base_quat, smooth_t);
+            let (cam_anchor, extra_dist, extra_fov) = if self.screenshot_camera.is_some() {
+                (veh_isometry.position, 0.0, 0.0)
+            } else {
+                let anchor = self.spring_cam.step(veh_isometry.position, camera_dt);
+                let (lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
+                let (d, f) = camera::speed_pullback(glam::Vec3::from(lin).length());
+                (anchor, d, f)
+            };
             let base = Isometry {
-                position: veh_isometry.position,
+                position: cam_anchor,
                 orientation: smooth_quat,
             };
             self.last_camera_base_quat = smooth_quat;
 
+            let dist = cc.distance + extra_dist;
             let source = glam::Vec3::from(cc.target)
-                + cc.distance
+                + dist
                     * glam::Vec3::new(
                         -cc.azimuth.sin() * cc.altitude.cos(),
                         cc.altitude.sin(),
@@ -1730,7 +1766,7 @@ impl Game {
             };
             blade_engine::FrameCamera {
                 transform: (base * local.inverse()).to_blade(),
-                fov_y: cc.fov,
+                fov_y: cc.fov + extra_fov,
             }
         };
 
