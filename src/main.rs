@@ -3,6 +3,7 @@ mod combat;
 mod config;
 mod hud;
 mod lamps;
+mod vfx;
 mod weapons;
 
 use std::{f32::consts, fs, mem, ops, path::PathBuf, time};
@@ -226,6 +227,8 @@ struct Game {
     charge: combat::ChargePad,
     charge_pad_visual: Option<blade_engine::ObjectHandle>,
     lamps: lamps::Lamps,
+    vfx: vfx::Vfx,
+    ram_cooldown: f32,
     cam_config: config::Camera,
     spawn_pos: glam::Vec3,
     /// When set, decrement each redraw and quit at 0 (CI / lavapipe smoke).
@@ -598,6 +601,7 @@ impl Game {
             .collect();
         let lamps = lamps::Lamps::load(&mut engine, &data_path);
         log::info!("City lamps: {}", lamps.count());
+        let vfx = vfx::Vfx::new(&mut engine);
 
         Self {
             engine,
@@ -617,6 +621,8 @@ impl Game {
             charge: combat::ChargePad::default(),
             charge_pad_visual,
             lamps,
+            vfx,
+            ram_cooldown: 0.0,
             cam_config,
             spawn_pos,
             smoke_frames_left: smoke.then_some(SMOKE_FRAMES),
@@ -881,6 +887,8 @@ impl Game {
         for projectile in self.projectiles.drain(..) {
             self.engine.remove_object(projectile.handle);
         }
+        self.vfx.clear_debris(&mut self.engine);
+        self.ram_cooldown = 0.0;
         self.engine.drain_contacts().for_each(drop);
         self.opponent.combat.reset();
         self.vehicle.combat.reset();
@@ -986,6 +994,10 @@ impl Game {
                 }
             }
         }
+        if kind != weapons::WeaponKind::Cannon {
+            self.vfx
+                .hit_sparks(&mut self.engine, origin + forward * 2.1, 14);
+        }
         log::info!("Fired {} (mult={mult:.0}x)", kind.label());
     }
 
@@ -1008,10 +1020,39 @@ impl Game {
         log::info!("Fired projectile toward {:?}", target);
     }
 
-    fn apply_opponent_damage(&mut self, amount: f32) {
-        if self.opponent.combat.destroyed() {
+    fn apply_player_damage(&mut self, amount: f32) {
+        if self.vehicle.combat.destroyed() || amount <= 0.0 {
             return;
         }
+        let prev = self.vehicle.damage;
+        self.vehicle.combat.damage(amount);
+        self.sync_player_damage();
+        let pos = glam::Vec3::from(
+            self.engine
+                .get_object_transform(
+                    self.vehicle.body_handle,
+                    blade_engine::Prediction::LastKnown,
+                )
+                .position,
+        );
+        if self.vehicle.damage != prev || self.vehicle.combat.destroyed() {
+            self.vfx.spawn_debris(&mut self.engine, pos, 4);
+            if self.vehicle.combat.destroyed() {
+                self.vfx.explosion(&mut self.engine, pos);
+            }
+        }
+        log::info!(
+            "Player HP: {:.0}/{:.0}",
+            self.vehicle.combat.hp,
+            combat::MAX_HP
+        );
+    }
+
+    fn apply_opponent_damage(&mut self, amount: f32) {
+        if self.opponent.combat.destroyed() || amount <= 0.0 {
+            return;
+        }
+        let prev = self.opponent.damage;
         self.opponent.combat.damage(amount);
         log::info!(
             "Opponent HP: {:.0}/{:.0}",
@@ -1019,8 +1060,17 @@ impl Game {
             OPPONENT_MAX_HP
         );
         self.sync_opponent_damage();
+        let pos = glam::Vec3::from(
+            self.engine
+                .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown)
+                .position,
+        );
         if self.opponent.combat.destroyed() {
+            self.vfx.explosion(&mut self.engine, pos);
+            self.vfx.spawn_debris(&mut self.engine, pos, 6);
             log::info!("Opponent destroyed");
+        } else if self.opponent.damage != prev {
+            self.vfx.spawn_debris(&mut self.engine, pos, 3);
         }
     }
 
@@ -1049,30 +1099,34 @@ impl Game {
         );
         for projectile in self.projectiles.iter_mut() {
             projectile.age += dt;
-            if projectile.kind == weapons::WeaponKind::Seeker && opponent_alive_now {
+            if projectile.kind == weapons::WeaponKind::Seeker {
                 let pose = self
                     .engine
                     .get_object_transform(projectile.handle, blade_engine::Prediction::LastKnown);
                 let pos = glam::Vec3::from(pose.position);
-                let (lin, _) = self.engine.get_velocity(projectile.handle);
-                let next_vel = weapons::steer_homing(
-                    glam::Vec3::from(lin),
-                    target_pos - pos,
-                    weapons::SEEKER_SPEED,
-                    weapons::SEEKER_TURN_RATE,
-                    dt,
-                );
-                self.engine
-                    .set_velocity(projectile.handle, next_vel.into(), [0.0; 3].into());
-                let dir = next_vel.normalize_or(glam::Vec3::Z);
-                let rot = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
-                self.engine.teleport_object(
-                    projectile.handle,
-                    blade_engine::Transform {
-                        position: pose.position,
-                        orientation: rot.into(),
-                    },
-                );
+                let back = glam::Quat::from(pose.orientation) * -glam::Vec3::Z;
+                self.vfx.rocket_trail(&mut self.engine, pos + back * 0.55);
+                if opponent_alive_now {
+                    let (lin, _) = self.engine.get_velocity(projectile.handle);
+                    let next_vel = weapons::steer_homing(
+                        glam::Vec3::from(lin),
+                        target_pos - pos,
+                        weapons::SEEKER_SPEED,
+                        weapons::SEEKER_TURN_RATE,
+                        dt,
+                    );
+                    self.engine
+                        .set_velocity(projectile.handle, next_vel.into(), [0.0; 3].into());
+                    let dir = next_vel.normalize_or(glam::Vec3::Z);
+                    let rot = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
+                    self.engine.teleport_object(
+                        projectile.handle,
+                        blade_engine::Transform {
+                            position: pose.position,
+                            orientation: rot.into(),
+                        },
+                    );
+                }
             }
         }
 
@@ -1081,10 +1135,18 @@ impl Game {
         // also despawn the shot.
         let mut hit: Vec<blade_engine::ObjectHandle> = Vec::new();
         let mut damaged_by: Vec<blade_engine::ObjectHandle> = Vec::new();
+        let mut rammed = false;
+        let player_handle = self.vehicle.body_handle;
         let opponent_handle = self.opponent.handle;
         let opponent_alive = !self.opponent.combat.destroyed();
         for contact in self.engine.drain_contacts() {
             let pair = [contact.object_a, contact.object_b];
+            if (pair[0] == player_handle && pair[1] == opponent_handle)
+                || (pair[1] == player_handle && pair[0] == opponent_handle)
+            {
+                rammed = true;
+                continue;
+            }
             let Some(&proj) = pair
                 .iter()
                 .find(|h| self.projectiles.iter().any(|p| p.handle == **h))
@@ -1128,9 +1190,51 @@ impl Game {
             let collided = hit.contains(&p.handle);
             if expired || collided {
                 let removed = self.projectiles.swap_remove(i);
+                if collided {
+                    let hit_pos = glam::Vec3::from(
+                        self.engine
+                            .get_object_transform(
+                                removed.handle,
+                                blade_engine::Prediction::LastKnown,
+                            )
+                            .position,
+                    );
+                    if removed.kind == weapons::WeaponKind::Seeker {
+                        self.vfx.explosion(&mut self.engine, hit_pos);
+                    } else {
+                        self.vfx.hit_sparks(&mut self.engine, hit_pos, 26);
+                    }
+                }
                 self.engine.remove_object(removed.handle);
             } else {
                 i += 1;
+            }
+        }
+
+        if self.ram_cooldown > 0.0 {
+            self.ram_cooldown = (self.ram_cooldown - dt).max(0.0);
+        }
+        if rammed && self.ram_cooldown <= 0.0 {
+            let (player_vel, _) = self.engine.get_velocity(player_handle);
+            let rel_speed = glam::Vec3::from(player_vel).length();
+            let dmg = vfx::ram_damage(rel_speed);
+            if dmg > 0.0 {
+                self.ram_cooldown = 0.65;
+                let p_pos = glam::Vec3::from(
+                    self.engine
+                        .get_object_transform(player_handle, blade_engine::Prediction::LastKnown)
+                        .position,
+                );
+                let o_pos = glam::Vec3::from(
+                    self.engine
+                        .get_object_transform(opponent_handle, blade_engine::Prediction::LastKnown)
+                        .position,
+                );
+                let mid = (p_pos + o_pos) * 0.5 + glam::Vec3::Y * 0.4;
+                self.vfx.hit_sparks(&mut self.engine, mid, 36);
+                self.vfx.spawn_debris(&mut self.engine, mid, 3);
+                self.apply_opponent_damage(dmg);
+                self.apply_player_damage(dmg * 0.5);
             }
         }
     }
@@ -1144,6 +1248,27 @@ impl Game {
             self.update_projectiles(engine_dt);
             self.update_charge_pad();
             self.update_pickups(engine_dt);
+            let player_pos = glam::Vec3::from(
+                self.engine
+                    .get_object_transform(
+                        self.vehicle.body_handle,
+                        blade_engine::Prediction::LastKnown,
+                    )
+                    .position,
+            );
+            let opp_pos = glam::Vec3::from(
+                self.engine
+                    .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown)
+                    .position,
+            );
+            self.vfx.update(
+                &mut self.engine,
+                engine_dt,
+                &[
+                    (player_pos, self.vehicle.damage),
+                    (opp_pos, self.opponent.damage),
+                ],
+            );
         }
         let focus = self.engine.get_object_transform(
             self.vehicle.body_handle,
