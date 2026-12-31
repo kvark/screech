@@ -247,6 +247,8 @@ pub fn default_arena_pickups() -> Vec<ArenaPickup> {
         ArenaPickup::new([-7.5, 1.02, 8.5], PickupKind::ShrapnelAmmo(4)),
         ArenaPickup::new([8.5, 1.02, -6.5], PickupKind::ShrapnelAmmo(4)),
         ArenaPickup::new([10.0, 1.02, 10.5], PickupKind::Repair(35.0)),
+        // Bonus rooftop Seeker crate on top of the East Overpass deck.
+        ArenaPickup::new([12.4, 3.24, 2.0], PickupKind::SeekerAmmo(3)),
     ]
 }
 

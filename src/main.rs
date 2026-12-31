@@ -3,6 +3,7 @@ mod combat;
 mod config;
 mod hud;
 mod lamps;
+mod props;
 mod vfx;
 mod weapons;
 
@@ -224,6 +225,7 @@ struct Game {
     projectiles: Vec<Projectile>,
     arsenal: weapons::Arsenal,
     pickups: Vec<PickupSlot>,
+    props: Vec<props::DestructibleProp>,
     charge: combat::ChargePad,
     charge_pad_visual: Option<blade_engine::ObjectHandle>,
     lamps: lamps::Lamps,
@@ -599,6 +601,10 @@ impl Game {
                 PickupSlot { pickup, visual }
             })
             .collect();
+        let mut props = props::default_arena_props();
+        for prop in &mut props {
+            prop.spawn_intact(&mut engine);
+        }
         let lamps = lamps::Lamps::load(&mut engine, &data_path);
         log::info!("City lamps: {}", lamps.count());
         let vfx = vfx::Vfx::new(&mut engine);
@@ -618,6 +624,7 @@ impl Game {
             projectiles: Vec::new(),
             arsenal,
             pickups,
+            props,
             charge: combat::ChargePad::default(),
             charge_pad_visual,
             lamps,
@@ -888,6 +895,9 @@ impl Game {
             self.engine.remove_object(projectile.handle);
         }
         self.vfx.clear_debris(&mut self.engine);
+        for prop in &mut self.props {
+            prop.reset(&mut self.engine);
+        }
         self.ram_cooldown = 0.0;
         self.engine.drain_contacts().for_each(drop);
         self.opponent.combat.reset();
@@ -1135,6 +1145,7 @@ impl Game {
         // also despawn the shot.
         let mut hit: Vec<blade_engine::ObjectHandle> = Vec::new();
         let mut damaged_by: Vec<blade_engine::ObjectHandle> = Vec::new();
+        let mut smashed_props: Vec<usize> = Vec::new();
         let mut rammed = false;
         let player_handle = self.vehicle.body_handle;
         let opponent_handle = self.opponent.handle;
@@ -1146,6 +1157,24 @@ impl Game {
             {
                 rammed = true;
                 continue;
+            }
+            // Check if player car or any projectile hit a destructible prop.
+            if let Some((idx, prop_h)) = self.props.iter().enumerate().find_map(|(i, p)| {
+                p.handle
+                    .filter(|&h| h == pair[0] || h == pair[1])
+                    .map(|h| (i, h))
+            }) {
+                let other = if pair[0] == prop_h { pair[1] } else { pair[0] };
+                let hit_by_player =
+                    other == player_handle || self.vehicle.wheels.iter().any(|w| w.object == other);
+                let hit_by_proj = self.projectiles.iter().any(|p| p.handle == other);
+                if hit_by_player || hit_by_proj {
+                    smashed_props.push(idx);
+                    if hit_by_proj {
+                        hit.push(other);
+                    }
+                    continue;
+                }
             }
             let Some(&proj) = pair
                 .iter()
@@ -1171,6 +1200,12 @@ impl Game {
         hit.dedup();
         damaged_by.sort_unstable();
         damaged_by.dedup();
+
+        smashed_props.sort_unstable();
+        smashed_props.dedup();
+        for idx in smashed_props {
+            self.props[idx].smash(&mut self.engine, &mut self.vfx);
+        }
 
         if !damaged_by.is_empty() {
             // One damage tick per projectile that connected this frame.

@@ -161,7 +161,6 @@ impl Vfx {
         engine.particle_burst(self.smoke, 28, (pos + glam::Vec3::Y * 0.4).into());
     }
 
-    #[allow(dead_code)]
     pub fn water_burst(&mut self, engine: &mut blade_engine::Engine, pos: glam::Vec3) {
         engine.particle_burst(self.spray, 44, (pos + glam::Vec3::Y * 0.4).into());
     }
