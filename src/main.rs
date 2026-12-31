@@ -244,6 +244,8 @@ struct Game {
     screenshot_mode: bool,
     /// When set, the frame camera uses this instead of `cam_config` (official shots).
     screenshot_camera: Option<config::Camera>,
+    /// Optional scripted action during screenshot settle for deterministic feature captures.
+    demo_action: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -647,6 +649,7 @@ impl Game {
             screenshot_camera: screenshot.as_ref().and_then(|req| {
                 camera_override().or_else(|| req.official.then(official_screenshot_camera))
             }),
+            demo_action: arg_value("--demo-action"),
         }
     }
 
@@ -1508,6 +1511,31 @@ impl Game {
                     if *left == 0 {
                         log::info!("Smoke complete — exiting cleanly");
                         return Err(QuitEvent);
+                    }
+                }
+                if let Some(left) = self.screenshot_frames_left
+                    && let Some(action) = self.demo_action.clone()
+                {
+                    match action.as_str() {
+                        "seeker" if left == 26 => {
+                            self.arsenal.select(weapons::WeaponKind::Seeker);
+                            self.fire_projectile();
+                        }
+                        "shrapnel" if left == 22 => {
+                            self.arsenal.select(weapons::WeaponKind::Shrapnel);
+                            self.fire_projectile();
+                        }
+                        "wreck" if left == 40 => {
+                            self.apply_opponent_damage(OPPONENT_MAX_HP);
+                        }
+                        "prop" if left == 30 => {
+                            for idx in [0usize, 1, 4] {
+                                if idx < self.props.len() {
+                                    self.props[idx].smash(&mut self.engine, &mut self.vfx);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(left) = self.screenshot_frames_left.as_mut() {
