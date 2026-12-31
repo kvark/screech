@@ -24,6 +24,12 @@ impl Combat {
         }
     }
 
+    pub fn heal(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.hp = (self.hp + amount).min(MAX_HP);
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -94,13 +100,18 @@ impl ChargePad {
         }
     }
 
-    pub fn next_damage(&mut self) -> f32 {
+    pub fn next_multiplier(&mut self) -> f32 {
         if self.armed() {
             *self = Self::Spent;
-            PROJECTILE_DAMAGE * 2.0
+            2.0
         } else {
-            PROJECTILE_DAMAGE
+            1.0
         }
+    }
+
+    #[cfg(test)]
+    pub fn next_damage(&mut self) -> f32 {
+        PROJECTILE_DAMAGE * self.next_multiplier()
     }
 }
 
