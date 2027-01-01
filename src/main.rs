@@ -1138,8 +1138,6 @@ impl Game {
                         weapons::SEEKER_TURN_RATE,
                         dt,
                     );
-                    self.engine
-                        .set_velocity(projectile.handle, next_vel.into(), [0.0; 3].into());
                     let dir = next_vel.normalize_or(glam::Vec3::Z);
                     let rot = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
                     self.engine.teleport_object(
@@ -1149,6 +1147,9 @@ impl Game {
                             orientation: rot.into(),
                         },
                     );
+                    // Teleporting zeroes velocity, so apply the new heading afterwards.
+                    self.engine
+                        .set_velocity(projectile.handle, next_vel.into(), [0.0; 3].into());
                 }
             }
         }
@@ -1491,8 +1492,21 @@ impl Game {
                 // Smoke: fire at the parked opponent so contact/damage is exercised.
                 if let Some(left) = self.smoke_frames_left {
                     if left == SMOKE_FRAMES.saturating_sub(5) {
-                        let aim = glam::Vec3::from(OPPONENT_SPAWN);
-                        self.fire_projectile_toward(aim);
+                        if matches!(
+                            self.demo_action.as_deref(),
+                            Some("seeker" | "shrapnel" | "cannon")
+                        ) {
+                            let kind = self
+                                .demo_action
+                                .as_deref()
+                                .and_then(weapons::WeaponKind::parse)
+                                .unwrap();
+                            self.arsenal.select(kind);
+                            self.fire_projectile();
+                        } else {
+                            let aim = glam::Vec3::from(OPPONENT_SPAWN);
+                            self.fire_projectile_toward(aim);
+                        }
                     }
                     if left == 1 {
                         log::info!(
@@ -1501,6 +1515,16 @@ impl Game {
                             OPPONENT_MAX_HP as u32,
                             self.opponent.combat.destroyed()
                         );
+                        if let Some(expected) =
+                            self.demo_action.as_deref().and_then(smoke_expected_damage)
+                        {
+                            let dealt = OPPONENT_MAX_HP - self.opponent.combat.hp;
+                            assert!(
+                                dealt >= expected,
+                                "Smoke weapon check failed: {:?}, dealt {dealt} damage, expected at least {expected}",
+                                self.demo_action
+                            );
+                        }
                     }
                 }
 
@@ -1844,6 +1868,16 @@ impl winit::application::ApplicationHandler for App {
                 event_loop.exit();
             }
         }
+    }
+}
+
+/// Minimum damage expected from a smoke run that fires a selected weapon.
+fn smoke_expected_damage(action: &str) -> Option<f32> {
+    match action {
+        "seeker" => Some(weapons::SEEKER_DAMAGE),
+        "shrapnel" => Some(weapons::SHRAPNEL_PELLET_DAMAGE),
+        "cannon" => Some(PROJECTILE_DAMAGE),
+        _ => None,
     }
 }
 
