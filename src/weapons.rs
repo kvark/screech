@@ -225,6 +225,16 @@ impl ArenaPickup {
         }
     }
 
+    /// Collect this pickup only if the car is still alive.
+    pub fn collect_for(
+        &mut self,
+        car_pos: glam::Vec3,
+        _arsenal: &mut Arsenal,
+        health: &mut crate::combat::Combat,
+    ) -> bool {
+        health.can_control() && self.try_collect(car_pos)
+    }
+
     /// Advance respawn cooldown. Returns true on the exact tick it becomes available again.
     pub fn tick(&mut self, dt: f32) -> bool {
         if self.cooldown > 0.0 && dt.is_finite() && dt > 0.0 {

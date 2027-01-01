@@ -727,6 +727,7 @@ impl Game {
     fn set_velocity(&mut self, velocity: f32) {
         self.engine.wake_up(self.vehicle.body_handle);
         self.update_time();
+        let velocity = self.vehicle.combat.control_input(velocity);
         for wheel in self.vehicle.wheels.iter() {
             self.engine.set_joint_motor(
                 wheel.spin_joint,
@@ -738,8 +739,9 @@ impl Game {
     }
 
     fn set_steering(&mut self, angle_rad: f32) {
-        self.steer_input = angle_rad;
         self.update_time();
+        let angle_rad = self.vehicle.combat.control_input(angle_rad);
+        self.steer_input = angle_rad;
         for wheel in self.vehicle.wheels.iter() {
             if let Some(handle) = wheel.steer_joint {
                 self.engine.set_joint_motor(
@@ -824,7 +826,10 @@ impl Game {
             if slot.pickup.tick(dt) && slot.visual.is_none() {
                 slot.visual = Some(Self::spawn_pickup_visual(&mut self.engine, &slot.pickup));
             }
-            if slot.pickup.try_collect(car_pos) {
+            if slot
+                .pickup
+                .collect_for(car_pos, &mut self.arsenal, &mut self.vehicle.combat)
+            {
                 if let Some(handle) = slot.visual.take() {
                     self.engine.remove_object(handle);
                 }
@@ -880,7 +885,7 @@ impl Game {
     }
 
     fn update_charge_pad(&mut self) {
-        if self.opponent.combat.destroyed() {
+        if self.opponent.combat.destroyed() || !self.vehicle.combat.can_control() {
             return;
         }
         let car = self.engine.get_object_transform(
@@ -973,6 +978,9 @@ impl Game {
     }
 
     fn fire_projectile(&mut self) {
+        if !self.vehicle.combat.can_control() {
+            return;
+        }
         let transform = self.engine.get_object_transform(
             self.vehicle.body_handle,
             blade_engine::Prediction::LastKnown,
@@ -1026,6 +1034,9 @@ impl Game {
 
     /// Spawn a Cannon projectile aimed at a world-space point (used by smoke / testing).
     fn fire_projectile_toward(&mut self, target: glam::Vec3) {
+        if !self.vehicle.combat.can_control() {
+            return;
+        }
         let transform = self.engine.get_object_transform(
             self.vehicle.body_handle,
             blade_engine::Prediction::LastKnown,
@@ -1064,11 +1075,31 @@ impl Game {
                 self.vfx.explosion(&mut self.engine, pos);
             }
         }
+        if self.vehicle.combat.destroyed() {
+            self.stop_player_motors();
+        }
         log::info!(
             "Player HP: {:.0}/{:.0}",
             self.vehicle.combat.hp,
             combat::MAX_HP
         );
+    }
+
+    /// Cut drive and steering without advancing time (called from within an update).
+    fn stop_player_motors(&mut self) {
+        self.steer_input = 0.0;
+        for wheel in &self.vehicle.wheels {
+            self.engine.set_joint_motor(
+                wheel.spin_joint,
+                blade_engine::JointAxis::AngularX,
+                0.0,
+                0.0,
+            );
+            if let Some(handle) = wheel.steer_joint {
+                self.engine
+                    .set_joint_motor(handle, blade_engine::JointAxis::AngularY, 0.0, 0.0);
+            }
+        }
     }
 
     fn apply_opponent_damage(&mut self, amount: f32) {
@@ -1300,7 +1331,7 @@ impl Game {
             self.update_projectiles(engine_dt);
             self.update_charge_pad();
             self.update_pickups(engine_dt);
-            if self.steer_input.abs() > 0.05 {
+            if self.vehicle.combat.can_control() && self.steer_input.abs() > 0.05 {
                 let pose = self.engine.get_object_transform(
                     self.vehicle.body_handle,
                     blade_engine::Prediction::LastKnown,
@@ -1385,6 +1416,10 @@ impl Game {
                 winit::keyboard::KeyCode::Escape => {
                     return Err(QuitEvent);
                 }
+                winit::keyboard::KeyCode::KeyR => {
+                    self.restart_arena();
+                }
+                _ if !self.vehicle.combat.can_control() => {}
                 winit::keyboard::KeyCode::ArrowUp | winit::keyboard::KeyCode::KeyW => {
                     self.set_velocity(100.0);
                 }
@@ -1431,9 +1466,7 @@ impl Game {
                         (self.vehicle.jump_impulse * up).into(),
                     );
                 }
-                winit::keyboard::KeyCode::KeyR => {
-                    self.restart_arena();
-                }
+
                 winit::keyboard::KeyCode::KeyF => {
                     self.fire_projectile();
                 }
