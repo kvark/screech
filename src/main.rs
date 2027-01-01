@@ -1541,6 +1541,19 @@ impl Game {
                             self.fire_projectile_toward(aim);
                         }
                     }
+                    // The default smoke run also fires a Seeker after the cannon,
+                    // so existing CI covers homing without changing the workflow.
+                    if left == SMOKE_FRAMES / 2 && self.demo_action.is_none() {
+                        let selected = self.arsenal.selected;
+                        assert_eq!(
+                            self.opponent.combat.hp,
+                            OPPONENT_MAX_HP - PROJECTILE_DAMAGE,
+                            "Smoke cannon check failed"
+                        );
+                        self.arsenal.select(weapons::WeaponKind::Seeker);
+                        self.fire_projectile();
+                        self.arsenal.select(selected);
+                    }
                     if left == 1 {
                         log::info!(
                             "Smoke opponent HP: {:.0}/{} destroyed={}",
@@ -1548,6 +1561,14 @@ impl Game {
                             OPPONENT_MAX_HP as u32,
                             self.opponent.combat.destroyed()
                         );
+                        if self.demo_action.is_none() {
+                            let expected =
+                                OPPONENT_MAX_HP - PROJECTILE_DAMAGE - weapons::SEEKER_DAMAGE;
+                            assert_eq!(
+                                self.opponent.combat.hp, expected,
+                                "Smoke check failed: cannon and Seeker must both damage the opponent"
+                            );
+                        }
                         if let Some(expected) =
                             self.demo_action.as_deref().and_then(smoke_expected_damage)
                         {

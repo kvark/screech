@@ -57,4 +57,3 @@ jobs:
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_ICD_FILENAMES"
           xvfb-run -a ./target/release/screech --smoke
-          xvfb-run -a ./target/release/screech --smoke --demo-action seeker
