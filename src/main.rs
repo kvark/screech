@@ -1,7 +1,12 @@
+mod camera;
 mod cars;
 mod combat;
 mod config;
 mod hud;
+mod lamps;
+mod props;
+mod vfx;
+mod weapons;
 
 use std::{f32::consts, fs, mem, ops, path::PathBuf, time};
 
@@ -15,6 +20,12 @@ struct Wheel {
 
 struct Vehicle {
     body_handle: blade_engine::ObjectHandle,
+    /// Visual-only hull rigidly attached to the body, swapped as the car is damaged.
+    shell: blade_engine::ObjectHandle,
+    combat: combat::Combat,
+    body: cars::Body,
+    damage: cars::Damage,
+    visual_pose: (glam::Vec3, glam::Vec3),
     jump_impulse: f32,
     roll_impulse: f32,
     wheels: Vec<Wheel>,
@@ -22,8 +33,15 @@ struct Vehicle {
 
 struct Projectile {
     handle: blade_engine::ObjectHandle,
+    kind: weapons::WeaponKind,
     age: f32,
+    lifetime: f32,
     damage: f32,
+}
+
+struct PickupSlot {
+    pickup: weapons::ArenaPickup,
+    visual: Option<blade_engine::ObjectHandle>,
 }
 
 /// Parked dummy mecho across the arena — HP drops when projectiles hit it.
@@ -116,20 +134,24 @@ fn screenshot_arg() -> Option<ScreenshotRequest> {
     None
 }
 
-fn projectile_object_config() -> blade_engine::config::Object {
+fn projectile_object_config(kind: weapons::WeaponKind) -> blade_engine::config::Object {
+    let (scale, radius, density) = match kind {
+        weapons::WeaponKind::Cannon => (PROJECTILE_RADIUS * 2.0, PROJECTILE_RADIUS, 40.0),
+        weapons::WeaponKind::Seeker => (1.0, 0.22, 20.0),
+        weapons::WeaponKind::Shrapnel => (1.0, 0.14, 25.0),
+    };
     blade_engine::config::Object {
-        name: "projectile".to_string(),
+        name: format!("projectile/{}", kind.label()),
         visuals: vec![blade_engine::config::Visual {
-            model: "projectile.gltf".to_string(),
-            scale: PROJECTILE_RADIUS * 2.0,
+            model: kind.model_name().to_string(),
+            scale,
             ..Default::default()
         }],
         colliders: vec![blade_engine::config::Collider {
-            density: 40.0,
-            shape: blade_engine::config::Shape::Ball {
-                radius: PROJECTILE_RADIUS,
-            },
+            density,
+            shape: blade_engine::config::Shape::Ball { radius },
             friction: 0.05,
+            // Must stay 0.0: Blade samples contacts once per update.
             restitution: 0.0,
             pos: [0.0; 3].into(),
             rot: [0.0; 3].into(),
@@ -202,8 +224,16 @@ struct Game {
     vehicle: Vehicle,
     opponent: Opponent,
     projectiles: Vec<Projectile>,
+    arsenal: weapons::Arsenal,
+    pickups: Vec<PickupSlot>,
+    props: Vec<props::DestructibleProp>,
     charge: combat::ChargePad,
     charge_pad_visual: Option<blade_engine::ObjectHandle>,
+    lamps: lamps::Lamps,
+    vfx: vfx::Vfx,
+    spring_cam: camera::SpringCamera,
+    steer_input: f32,
+    ram_cooldown: f32,
     cam_config: config::Camera,
     spawn_pos: glam::Vec3,
     /// When set, decrement each redraw and quit at 0 (CI / lavapipe smoke).
@@ -214,6 +244,8 @@ struct Game {
     screenshot_mode: bool,
     /// When set, the frame camera uses this instead of `cam_config` (official shots).
     screenshot_camera: Option<config::Camera>,
+    /// Optional scripted action during screenshot settle for deterministic feature captures.
+    demo_action: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -333,14 +365,20 @@ impl Game {
             &fs::read(data_path.join("raceFuture.ron")).expect("Unable to open the vehicle config"),
         )
         .expect("Unable to parse the vehicle config");
-        let mut veh_config = veh_config;
-        if let Some(body) = arg_value("--player-car").and_then(|name| cars::Body::parse(&name)) {
-            veh_config.body.visual.model =
-                cars::model_name(body, cars::Team::Blue, cars::Damage::Clean);
+        let player_body = car_body_arg("--player-car", cars::Body::Muscle);
+        let mut player_combat = combat::Combat::default();
+        if let Some(hp) = arg_value("--player-hp").and_then(|v| v.parse::<f32>().ok()) {
+            player_combat.hp = hp.clamp(0.0, combat::MAX_HP);
         }
+        let player_damage = cars::Damage::from_hp(player_combat.hp, combat::MAX_HP);
+        let visual_pose = (
+            glam::Vec3::from(veh_config.body.visual.pos),
+            glam::Vec3::from(veh_config.body.visual.rot),
+        );
+        // The physics body is invisible; a jointed shell carries the hull mesh.
         let body_config = blade_engine::config::Object {
             name: "vehicle/body".to_string(),
-            visuals: vec![veh_config.body.visual],
+            visuals: vec![],
             colliders: vec![veh_config.body.collider],
             additional_mass: None,
         };
@@ -354,10 +392,22 @@ impl Game {
                 },
                 blade_engine::DynamicInput::Full,
             ),
+            shell: Self::spawn_shell(
+                &mut engine,
+                spawn_pos,
+                player_body,
+                player_damage,
+                visual_pose,
+            ),
+            combat: player_combat,
+            body: player_body,
+            damage: player_damage,
+            visual_pose,
             jump_impulse: veh_config.jump_impulse,
             roll_impulse: veh_config.roll_impulse,
             wheels: Vec::new(),
         };
+        Self::attach_shell(&mut engine, vehicle.body_handle, vehicle.shell);
         let wheel_config = blade_engine::config::Object {
             name: "vehicle/wheel".to_string(),
             visuals: vec![veh_config.wheel.visual],
@@ -545,6 +595,24 @@ impl Game {
             std::env::var_os("SCREECH_SMOKE").is_some() || std::env::args().any(|a| a == "--smoke");
 
         let charge_pad_visual = Some(Self::spawn_charge_pad(&mut engine));
+        let mut arsenal = weapons::Arsenal::default();
+        if let Some(kind) = arg_value("--weapon").and_then(|v| weapons::WeaponKind::parse(&v)) {
+            arsenal.select(kind);
+        }
+        let pickups = weapons::default_arena_pickups()
+            .into_iter()
+            .map(|pickup| {
+                let visual = Some(Self::spawn_pickup_visual(&mut engine, &pickup));
+                PickupSlot { pickup, visual }
+            })
+            .collect();
+        let mut props = props::default_arena_props();
+        for prop in &mut props {
+            prop.spawn_intact(&mut engine);
+        }
+        let lamps = lamps::Lamps::load(&mut engine, &data_path);
+        log::info!("City lamps: {}", lamps.count());
+        let vfx = vfx::Vfx::new(&mut engine);
 
         Self {
             engine,
@@ -559,8 +627,16 @@ impl Game {
             vehicle,
             opponent,
             projectiles: Vec::new(),
+            arsenal,
+            pickups,
+            props,
             charge: combat::ChargePad::default(),
             charge_pad_visual,
+            lamps,
+            vfx,
+            spring_cam: camera::SpringCamera::default(),
+            steer_input: 0.0,
+            ram_cooldown: 0.0,
             cam_config,
             spawn_pos,
             smoke_frames_left: smoke.then_some(SMOKE_FRAMES),
@@ -573,12 +649,85 @@ impl Game {
             screenshot_camera: screenshot.as_ref().and_then(|req| {
                 camera_override().or_else(|| req.official.then(official_screenshot_camera))
             }),
+            demo_action: arg_value("--demo-action"),
         }
+    }
+
+    fn spawn_shell(
+        engine: &mut blade_engine::Engine,
+        position: glam::Vec3,
+        body: cars::Body,
+        damage: cars::Damage,
+        visual_pose: (glam::Vec3, glam::Vec3),
+    ) -> blade_engine::ObjectHandle {
+        let config = blade_engine::config::Object {
+            name: "vehicle/shell".to_string(),
+            visuals: vec![blade_engine::config::Visual {
+                model: cars::model_name(body, cars::Team::Blue, damage),
+                pos: visual_pose.0.into(),
+                rot: visual_pose.1.into(),
+                ..Default::default()
+            }],
+            colliders: vec![],
+            // Nearly massless so the shell cannot disturb the vehicle dynamics.
+            additional_mass: Some(blade_engine::config::AdditionalMass {
+                density: 0.01,
+                shape: blade_engine::config::Shape::Ball { radius: 0.1 },
+            }),
+        };
+        engine.add_object(
+            &config,
+            blade_engine::Transform {
+                position: position.into(),
+                ..Default::default()
+            },
+            blade_engine::DynamicInput::Full,
+        )
+    }
+
+    fn attach_shell(
+        engine: &mut blade_engine::Engine,
+        body: blade_engine::ObjectHandle,
+        shell: blade_engine::ObjectHandle,
+    ) {
+        engine.add_joint(
+            body,
+            shell,
+            blade_engine::JointDesc {
+                is_hard: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Swap the player's hull mesh to a new damage state, keeping the pose.
+    fn set_player_damage(&mut self, damage: cars::Damage) {
+        if damage == self.vehicle.damage {
+            return;
+        }
+        let pose = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        self.engine.remove_object(self.vehicle.shell);
+        let shell = Self::spawn_shell(
+            &mut self.engine,
+            glam::Vec3::from(pose.position),
+            self.vehicle.body,
+            damage,
+            self.vehicle.visual_pose,
+        );
+        self.engine.teleport_object(shell, pose);
+        Self::attach_shell(&mut self.engine, self.vehicle.body_handle, shell);
+        self.vehicle.shell = shell;
+        self.vehicle.damage = damage;
+        log::info!("Player damage state: {damage:?}");
     }
 
     fn set_velocity(&mut self, velocity: f32) {
         self.engine.wake_up(self.vehicle.body_handle);
         self.update_time();
+        let velocity = self.vehicle.combat.control_input(velocity);
         for wheel in self.vehicle.wheels.iter() {
             self.engine.set_joint_motor(
                 wheel.spin_joint,
@@ -591,6 +740,8 @@ impl Game {
 
     fn set_steering(&mut self, angle_rad: f32) {
         self.update_time();
+        let angle_rad = self.vehicle.combat.control_input(angle_rad);
+        self.steer_input = angle_rad;
         for wheel in self.vehicle.wheels.iter() {
             if let Some(handle) = wheel.steer_joint {
                 self.engine.set_joint_motor(
@@ -633,6 +784,84 @@ impl Game {
             self.teleport_object_rel(wheel.object, &relative);
         }
         self.vehicle.wheels = wheels;
+        self.teleport_object_rel(self.vehicle.shell, &relative);
+    }
+
+    fn spawn_pickup_visual(
+        engine: &mut blade_engine::Engine,
+        pickup: &weapons::ArenaPickup,
+    ) -> blade_engine::ObjectHandle {
+        let config = blade_engine::config::Object {
+            name: format!("pickup/{}", pickup.kind.model_name()),
+            visuals: vec![blade_engine::config::Visual {
+                model: pickup.kind.model_name().to_string(),
+                ..Default::default()
+            }],
+            colliders: Vec::new(),
+            additional_mass: None,
+        };
+        engine.add_object(
+            &config,
+            blade_engine::Transform {
+                position: pickup.position.into(),
+                ..Default::default()
+            },
+            blade_engine::DynamicInput::Empty,
+        )
+    }
+
+    fn sync_player_damage(&mut self) {
+        let damage = cars::Damage::from_hp(self.vehicle.combat.hp, combat::MAX_HP);
+        self.set_player_damage(damage);
+    }
+
+    fn update_pickups(&mut self, dt: f32) {
+        let car = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        let car_pos = glam::Vec3::from(car.position);
+        let mut healed = false;
+        for slot in &mut self.pickups {
+            if slot.pickup.tick(dt) && slot.visual.is_none() {
+                slot.visual = Some(Self::spawn_pickup_visual(&mut self.engine, &slot.pickup));
+            }
+            if slot
+                .pickup
+                .collect_for(car_pos, &mut self.arsenal, &mut self.vehicle.combat)
+            {
+                if let Some(handle) = slot.visual.take() {
+                    self.engine.remove_object(handle);
+                }
+                match slot.pickup.kind {
+                    weapons::PickupKind::SeekerAmmo(n) => {
+                        let added = self.arsenal.add_ammo(weapons::WeaponKind::Seeker, n);
+                        log::info!(
+                            "Collected Seeker crate (+{added}, total {})",
+                            self.arsenal.seeker_ammo
+                        );
+                    }
+                    weapons::PickupKind::ShrapnelAmmo(n) => {
+                        let added = self.arsenal.add_ammo(weapons::WeaponKind::Shrapnel, n);
+                        log::info!(
+                            "Collected Shrapnel drum (+{added}, total {})",
+                            self.arsenal.shrapnel_ammo
+                        );
+                    }
+                    weapons::PickupKind::Repair(hp) => {
+                        self.vehicle.combat.heal(hp);
+                        healed = true;
+                        log::info!(
+                            "Collected Repair kit (+{hp:.0} HP, now {:.0})",
+                            self.vehicle.combat.hp
+                        );
+                    }
+                }
+            }
+        }
+        if healed {
+            self.sync_player_damage();
+        }
     }
 
     fn spawn_charge_pad(engine: &mut blade_engine::Engine) -> blade_engine::ObjectHandle {
@@ -656,7 +885,7 @@ impl Game {
     }
 
     fn update_charge_pad(&mut self) {
-        if self.opponent.combat.destroyed() {
+        if self.opponent.combat.destroyed() || !self.vehicle.combat.can_control() {
             return;
         }
         let car = self.engine.get_object_transform(
@@ -679,22 +908,79 @@ impl Game {
         for projectile in self.projectiles.drain(..) {
             self.engine.remove_object(projectile.handle);
         }
+        self.vfx.clear_debris(&mut self.engine);
+        for prop in &mut self.props {
+            prop.reset(&mut self.engine);
+        }
+        self.ram_cooldown = 0.0;
         self.engine.drain_contacts().for_each(drop);
         self.opponent.combat.reset();
+        self.vehicle.combat.reset();
+        self.arsenal.reset();
+        for slot in &mut self.pickups {
+            slot.pickup.reset();
+            if slot.visual.is_none() {
+                slot.visual = Some(Self::spawn_pickup_visual(&mut self.engine, &slot.pickup));
+            }
+        }
         self.charge = combat::ChargePad::default();
         if self.charge_pad_visual.is_none() {
             self.charge_pad_visual = Some(Self::spawn_charge_pad(&mut self.engine));
         }
         self.sync_opponent_damage();
+        self.sync_player_damage();
         self.teleport(self.spawn_pos);
         self.is_paused = false;
         self.last_camera_base_quat = glam::Quat::IDENTITY;
+        self.spring_cam.snap(self.spawn_pos);
         self.last_physics_update = time::Instant::now();
         self.last_camera_update = self.last_physics_update;
         log::info!("Arena restarted: opponent HP {OPPONENT_MAX_HP}/{OPPONENT_MAX_HP}");
     }
 
+    fn spawn_shot(
+        &mut self,
+        kind: weapons::WeaponKind,
+        spawn_pos: glam::Vec3,
+        dir: glam::Vec3,
+        damage: f32,
+        inherit_vel: glam::Vec3,
+    ) {
+        let (speed, lifetime) = match kind {
+            weapons::WeaponKind::Cannon => (PROJECTILE_SPEED, PROJECTILE_LIFETIME),
+            weapons::WeaponKind::Seeker => (weapons::SEEKER_SPEED, weapons::SEEKER_LIFETIME),
+            weapons::WeaponKind::Shrapnel => (weapons::SHRAPNEL_SPEED, weapons::SHRAPNEL_LIFETIME),
+        };
+        let dir = dir.normalize_or(glam::Vec3::Z);
+        let orientation = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
+        let handle = self.engine.add_object(
+            &projectile_object_config(kind),
+            blade_engine::Transform {
+                position: spawn_pos.into(),
+                orientation: orientation.into(),
+            },
+            blade_engine::DynamicInput::Full,
+        );
+        self.engine.set_ccd_enabled(handle, true);
+        if kind == weapons::WeaponKind::Cannon {
+            self.engine.set_color_tint(handle, [1.0, 0.35, 0.05, 1.0]);
+        }
+        let velocity = inherit_vel + dir * speed;
+        self.engine
+            .set_velocity(handle, velocity.into(), [0.0; 3].into());
+        self.projectiles.push(Projectile {
+            handle,
+            kind,
+            age: 0.0,
+            lifetime,
+            damage,
+        });
+    }
+
     fn fire_projectile(&mut self) {
+        if !self.vehicle.combat.can_control() {
+            return;
+        }
         let transform = self.engine.get_object_transform(
             self.vehicle.body_handle,
             blade_engine::Prediction::LastKnown,
@@ -703,77 +989,124 @@ impl Game {
         // Vehicle local: X=left, Y=up, Z=forward
         let forward = orientation * glam::Vec3::Z;
         let up = orientation * glam::Vec3::Y;
-        let spawn_pos = glam::Vec3::from(transform.position) + forward * 2.2 + up * 0.45;
-
-        let handle = self.engine.add_object(
-            &projectile_object_config(),
-            blade_engine::Transform {
-                position: spawn_pos.into(),
-                orientation: transform.orientation,
-            },
-            blade_engine::DynamicInput::Full,
-        );
-        self.engine.set_ccd_enabled(handle, true);
-        self.engine.set_color_tint(handle, [1.0, 0.35, 0.05, 1.0]);
-
+        let origin = glam::Vec3::from(transform.position) + up * 0.45;
         let (car_lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
-        let velocity = glam::Vec3::from(car_lin) + forward * PROJECTILE_SPEED;
-        self.engine
-            .set_velocity(handle, velocity.into(), [0.0; 3].into());
+        let inherit = glam::Vec3::from(car_lin);
 
-        let damage = self.charge.next_damage();
-        self.projectiles.push(Projectile {
-            handle,
-            age: 0.0,
-            damage,
-        });
-        log::info!("Fired projectile {:?}", handle);
+        let kind = self.arsenal.consume_for_fire();
+        let mult = self.charge.next_multiplier();
+        let damage = kind.base_damage() * mult;
+
+        match kind {
+            weapons::WeaponKind::Cannon => {
+                self.spawn_shot(kind, origin + forward * 2.2, forward, damage, inherit);
+            }
+            weapons::WeaponKind::Seeker => {
+                self.spawn_shot(
+                    kind,
+                    origin + forward * 2.4 + up * 0.2,
+                    forward,
+                    damage,
+                    inherit,
+                );
+            }
+            weapons::WeaponKind::Shrapnel => {
+                let dirs = weapons::shrapnel_spread_dirs(
+                    forward,
+                    up,
+                    weapons::SHRAPNEL_PELLETS,
+                    weapons::SHRAPNEL_HALF_SPREAD_RAD,
+                );
+                for dir in dirs {
+                    self.spawn_shot(kind, origin + dir * 2.2, dir, damage, inherit);
+                }
+            }
+        }
+        if kind != weapons::WeaponKind::Cannon {
+            self.vfx
+                .hit_sparks(&mut self.engine, origin + forward * 2.1, 14);
+            self.spring_cam.add_shake(0.18);
+        } else {
+            self.spring_cam.add_shake(0.06);
+        }
+        log::info!("Fired {} (mult={mult:.0}x)", kind.label());
     }
 
-    /// Spawn a projectile aimed at a world-space point (used by smoke / testing).
+    /// Spawn a Cannon projectile aimed at a world-space point (used by smoke / testing).
     fn fire_projectile_toward(&mut self, target: glam::Vec3) {
+        if !self.vehicle.combat.can_control() {
+            return;
+        }
         let transform = self.engine.get_object_transform(
             self.vehicle.body_handle,
             blade_engine::Prediction::LastKnown,
         );
         let origin = glam::Vec3::from(transform.position) + glam::Vec3::Y * 0.45;
-        let dir = (target - origin).normalize_or_zero();
-        let dir = if dir.length_squared() < 1e-6 {
-            glam::Vec3::Z
-        } else {
-            dir
-        };
-        let spawn_pos = origin + dir * 2.2;
-        let orientation = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
-
-        let handle = self.engine.add_object(
-            &projectile_object_config(),
-            blade_engine::Transform {
-                position: spawn_pos.into(),
-                orientation: orientation.into(),
-            },
-            blade_engine::DynamicInput::Full,
-        );
-        self.engine.set_ccd_enabled(handle, true);
-        self.engine.set_color_tint(handle, [1.0, 0.35, 0.05, 1.0]);
-
+        let dir = (target - origin).normalize_or(glam::Vec3::Z);
         let (car_lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
-        let velocity = glam::Vec3::from(car_lin) + dir * PROJECTILE_SPEED;
-        self.engine
-            .set_velocity(handle, velocity.into(), [0.0; 3].into());
+        self.spawn_shot(
+            weapons::WeaponKind::Cannon,
+            origin + dir * 2.2,
+            dir,
+            PROJECTILE_DAMAGE,
+            glam::Vec3::from(car_lin),
+        );
+        log::info!("Fired projectile toward {:?}", target);
+    }
 
-        self.projectiles.push(Projectile {
-            handle,
-            age: 0.0,
-            damage: PROJECTILE_DAMAGE,
-        });
-        log::info!("Fired projectile toward {:?} {:?}", target, handle);
+    fn apply_player_damage(&mut self, amount: f32) {
+        if self.vehicle.combat.destroyed() || amount <= 0.0 {
+            return;
+        }
+        let prev = self.vehicle.damage;
+        self.vehicle.combat.damage(amount);
+        self.sync_player_damage();
+        let pos = glam::Vec3::from(
+            self.engine
+                .get_object_transform(
+                    self.vehicle.body_handle,
+                    blade_engine::Prediction::LastKnown,
+                )
+                .position,
+        );
+        if self.vehicle.damage != prev || self.vehicle.combat.destroyed() {
+            self.vfx.spawn_debris(&mut self.engine, pos, 4);
+            if self.vehicle.combat.destroyed() {
+                self.vfx.explosion(&mut self.engine, pos);
+            }
+        }
+        if self.vehicle.combat.destroyed() {
+            self.stop_player_motors();
+        }
+        log::info!(
+            "Player HP: {:.0}/{:.0}",
+            self.vehicle.combat.hp,
+            combat::MAX_HP
+        );
+    }
+
+    /// Cut drive and steering without advancing time (called from within an update).
+    fn stop_player_motors(&mut self) {
+        self.steer_input = 0.0;
+        for wheel in &self.vehicle.wheels {
+            self.engine.set_joint_motor(
+                wheel.spin_joint,
+                blade_engine::JointAxis::AngularX,
+                0.0,
+                0.0,
+            );
+            if let Some(handle) = wheel.steer_joint {
+                self.engine
+                    .set_joint_motor(handle, blade_engine::JointAxis::AngularY, 0.0, 0.0);
+            }
+        }
     }
 
     fn apply_opponent_damage(&mut self, amount: f32) {
-        if self.opponent.combat.destroyed() {
+        if self.opponent.combat.destroyed() || amount <= 0.0 {
             return;
         }
+        let prev = self.opponent.damage;
         self.opponent.combat.damage(amount);
         log::info!(
             "Opponent HP: {:.0}/{:.0}",
@@ -781,8 +1114,17 @@ impl Game {
             OPPONENT_MAX_HP
         );
         self.sync_opponent_damage();
+        let pos = glam::Vec3::from(
+            self.engine
+                .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown)
+                .position,
+        );
         if self.opponent.combat.destroyed() {
+            self.vfx.explosion(&mut self.engine, pos);
+            self.vfx.spawn_debris(&mut self.engine, pos, 6);
             log::info!("Opponent destroyed");
+        } else if self.opponent.damage != prev {
+            self.vfx.spawn_debris(&mut self.engine, pos, 3);
         }
     }
 
@@ -803,8 +1145,44 @@ impl Game {
     }
 
     fn update_projectiles(&mut self, dt: f32) {
+        let opponent_alive_now = !self.opponent.combat.destroyed();
+        let target_pos = glam::Vec3::from(
+            self.engine
+                .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown)
+                .position,
+        );
         for projectile in self.projectiles.iter_mut() {
             projectile.age += dt;
+            if projectile.kind == weapons::WeaponKind::Seeker {
+                let pose = self
+                    .engine
+                    .get_object_transform(projectile.handle, blade_engine::Prediction::LastKnown);
+                let pos = glam::Vec3::from(pose.position);
+                let back = glam::Quat::from(pose.orientation) * -glam::Vec3::Z;
+                self.vfx.rocket_trail(&mut self.engine, pos + back * 0.55);
+                if opponent_alive_now {
+                    let (lin, _) = self.engine.get_velocity(projectile.handle);
+                    let next_vel = weapons::steer_homing(
+                        glam::Vec3::from(lin),
+                        target_pos - pos,
+                        weapons::SEEKER_SPEED,
+                        weapons::SEEKER_TURN_RATE,
+                        dt,
+                    );
+                    let dir = next_vel.normalize_or(glam::Vec3::Z);
+                    let rot = glam::Quat::from_rotation_arc(glam::Vec3::Z, dir);
+                    self.engine.teleport_object(
+                        projectile.handle,
+                        blade_engine::Transform {
+                            position: pose.position,
+                            orientation: rot.into(),
+                        },
+                    );
+                    // Teleporting zeroes velocity, so apply the new heading afterwards.
+                    self.engine
+                        .set_velocity(projectile.handle, next_vel.into(), [0.0; 3].into());
+                }
+            }
         }
 
         // Collect projectile handles involved in a contact after the grace window.
@@ -812,10 +1190,37 @@ impl Game {
         // also despawn the shot.
         let mut hit: Vec<blade_engine::ObjectHandle> = Vec::new();
         let mut damaged_by: Vec<blade_engine::ObjectHandle> = Vec::new();
+        let mut smashed_props: Vec<usize> = Vec::new();
+        let mut rammed = false;
+        let player_handle = self.vehicle.body_handle;
         let opponent_handle = self.opponent.handle;
         let opponent_alive = !self.opponent.combat.destroyed();
         for contact in self.engine.drain_contacts() {
             let pair = [contact.object_a, contact.object_b];
+            if (pair[0] == player_handle && pair[1] == opponent_handle)
+                || (pair[1] == player_handle && pair[0] == opponent_handle)
+            {
+                rammed = true;
+                continue;
+            }
+            // Check if player car or any projectile hit a destructible prop.
+            if let Some((idx, prop_h)) = self.props.iter().enumerate().find_map(|(i, p)| {
+                p.handle
+                    .filter(|&h| h == pair[0] || h == pair[1])
+                    .map(|h| (i, h))
+            }) {
+                let other = if pair[0] == prop_h { pair[1] } else { pair[0] };
+                let hit_by_player =
+                    other == player_handle || self.vehicle.wheels.iter().any(|w| w.object == other);
+                let hit_by_proj = self.projectiles.iter().any(|p| p.handle == other);
+                if hit_by_player || hit_by_proj {
+                    smashed_props.push(idx);
+                    if hit_by_proj {
+                        hit.push(other);
+                    }
+                    continue;
+                }
+            }
             let Some(&proj) = pair
                 .iter()
                 .find(|h| self.projectiles.iter().any(|p| p.handle == **h))
@@ -841,6 +1246,14 @@ impl Game {
         damaged_by.sort_unstable();
         damaged_by.dedup();
 
+        smashed_props.sort_unstable();
+        smashed_props.dedup();
+        for idx in smashed_props {
+            if self.props[idx].smash(&mut self.engine, &mut self.vfx) {
+                self.spring_cam.add_shake(0.22);
+            }
+        }
+
         if !damaged_by.is_empty() {
             // One damage tick per projectile that connected this frame.
             let damage = self
@@ -855,13 +1268,56 @@ impl Game {
         let mut i = 0;
         while i < self.projectiles.len() {
             let p = &self.projectiles[i];
-            let expired = p.age >= PROJECTILE_LIFETIME;
+            let expired = p.age >= p.lifetime;
             let collided = hit.contains(&p.handle);
             if expired || collided {
                 let removed = self.projectiles.swap_remove(i);
+                if collided {
+                    let hit_pos = glam::Vec3::from(
+                        self.engine
+                            .get_object_transform(
+                                removed.handle,
+                                blade_engine::Prediction::LastKnown,
+                            )
+                            .position,
+                    );
+                    if removed.kind == weapons::WeaponKind::Seeker {
+                        self.vfx.explosion(&mut self.engine, hit_pos);
+                    } else {
+                        self.vfx.hit_sparks(&mut self.engine, hit_pos, 26);
+                    }
+                }
                 self.engine.remove_object(removed.handle);
             } else {
                 i += 1;
+            }
+        }
+
+        if self.ram_cooldown > 0.0 {
+            self.ram_cooldown = (self.ram_cooldown - dt).max(0.0);
+        }
+        if rammed && self.ram_cooldown <= 0.0 {
+            let (player_vel, _) = self.engine.get_velocity(player_handle);
+            let rel_speed = glam::Vec3::from(player_vel).length();
+            let dmg = vfx::ram_damage(rel_speed);
+            if dmg > 0.0 {
+                self.ram_cooldown = 0.65;
+                let p_pos = glam::Vec3::from(
+                    self.engine
+                        .get_object_transform(player_handle, blade_engine::Prediction::LastKnown)
+                        .position,
+                );
+                let o_pos = glam::Vec3::from(
+                    self.engine
+                        .get_object_transform(opponent_handle, blade_engine::Prediction::LastKnown)
+                        .position,
+                );
+                let mid = (p_pos + o_pos) * 0.5 + glam::Vec3::Y * 0.4;
+                self.vfx.hit_sparks(&mut self.engine, mid, 36);
+                self.vfx.spawn_debris(&mut self.engine, mid, 3);
+                self.spring_cam.add_shake(0.45);
+                self.apply_opponent_damage(dmg);
+                self.apply_player_damage(dmg * 0.5);
             }
         }
     }
@@ -874,7 +1330,49 @@ impl Game {
             self.engine.update(engine_dt);
             self.update_projectiles(engine_dt);
             self.update_charge_pad();
+            self.update_pickups(engine_dt);
+            if self.vehicle.combat.can_control() && self.steer_input.abs() > 0.05 {
+                let pose = self.engine.get_object_transform(
+                    self.vehicle.body_handle,
+                    blade_engine::Prediction::LastKnown,
+                );
+                let forward = glam::Quat::from(pose.orientation) * glam::Vec3::Z;
+                let (lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
+                let fwd_speed = glam::Vec3::from(lin).dot(forward);
+                let roll = camera::corner_roll_impulse(self.steer_input, fwd_speed, engine_dt);
+                if roll.abs() > 1e-4 {
+                    self.engine
+                        .apply_angular_impulse(self.vehicle.body_handle, (roll * forward).into());
+                }
+            }
+            let player_pos = glam::Vec3::from(
+                self.engine
+                    .get_object_transform(
+                        self.vehicle.body_handle,
+                        blade_engine::Prediction::LastKnown,
+                    )
+                    .position,
+            );
+            let opp_pos = glam::Vec3::from(
+                self.engine
+                    .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown)
+                    .position,
+            );
+            self.vfx.update(
+                &mut self.engine,
+                engine_dt,
+                &[
+                    (player_pos, self.vehicle.damage),
+                    (opp_pos, self.opponent.damage),
+                ],
+            );
         }
+        let focus = self.engine.get_object_transform(
+            self.vehicle.body_handle,
+            blade_engine::Prediction::LastKnown,
+        );
+        self.lamps
+            .update(&mut self.engine, glam::Vec3::from(focus.position));
     }
 
     fn on_event(
@@ -918,6 +1416,10 @@ impl Game {
                 winit::keyboard::KeyCode::Escape => {
                     return Err(QuitEvent);
                 }
+                winit::keyboard::KeyCode::KeyR => {
+                    self.restart_arena();
+                }
+                _ if !self.vehicle.combat.can_control() => {}
                 winit::keyboard::KeyCode::ArrowUp | winit::keyboard::KeyCode::KeyW => {
                     self.set_velocity(100.0);
                 }
@@ -964,11 +1466,32 @@ impl Game {
                         (self.vehicle.jump_impulse * up).into(),
                     );
                 }
-                winit::keyboard::KeyCode::KeyR => {
-                    self.restart_arena();
-                }
+
                 winit::keyboard::KeyCode::KeyF => {
                     self.fire_projectile();
+                }
+                winit::keyboard::KeyCode::Digit1 => {
+                    self.arsenal.select(weapons::WeaponKind::Cannon);
+                }
+                winit::keyboard::KeyCode::Digit2 => {
+                    self.arsenal.select(weapons::WeaponKind::Seeker);
+                }
+                winit::keyboard::KeyCode::Digit3 => {
+                    self.arsenal.select(weapons::WeaponKind::Shrapnel);
+                }
+                winit::keyboard::KeyCode::KeyQ | winit::keyboard::KeyCode::Tab => {
+                    self.arsenal.cycle(1);
+                }
+                winit::keyboard::KeyCode::KeyE => {
+                    self.arsenal.cycle(-1);
+                }
+                winit::keyboard::KeyCode::KeyP => {
+                    self.vehicle.combat.hp = match self.vehicle.damage {
+                        cars::Damage::Clean => 60.0,
+                        cars::Damage::Dented => 20.0,
+                        cars::Damage::Wrecked => combat::MAX_HP,
+                    };
+                    self.sync_player_damage();
                 }
                 _ => {}
             },
@@ -1002,8 +1525,34 @@ impl Game {
                 // Smoke: fire at the parked opponent so contact/damage is exercised.
                 if let Some(left) = self.smoke_frames_left {
                     if left == SMOKE_FRAMES.saturating_sub(5) {
-                        let aim = glam::Vec3::from(OPPONENT_SPAWN);
-                        self.fire_projectile_toward(aim);
+                        if matches!(
+                            self.demo_action.as_deref(),
+                            Some("seeker" | "shrapnel" | "cannon")
+                        ) {
+                            let kind = self
+                                .demo_action
+                                .as_deref()
+                                .and_then(weapons::WeaponKind::parse)
+                                .unwrap();
+                            self.arsenal.select(kind);
+                            self.fire_projectile();
+                        } else {
+                            let aim = glam::Vec3::from(OPPONENT_SPAWN);
+                            self.fire_projectile_toward(aim);
+                        }
+                    }
+                    // The default smoke run also fires a Seeker after the cannon,
+                    // so existing CI covers homing without changing the workflow.
+                    if left == SMOKE_FRAMES / 2 && self.demo_action.is_none() {
+                        let selected = self.arsenal.selected;
+                        assert_eq!(
+                            self.opponent.combat.hp,
+                            OPPONENT_MAX_HP - PROJECTILE_DAMAGE,
+                            "Smoke cannon check failed"
+                        );
+                        self.arsenal.select(weapons::WeaponKind::Seeker);
+                        self.fire_projectile();
+                        self.arsenal.select(selected);
                     }
                     if left == 1 {
                         log::info!(
@@ -1012,6 +1561,24 @@ impl Game {
                             OPPONENT_MAX_HP as u32,
                             self.opponent.combat.destroyed()
                         );
+                        if self.demo_action.is_none() {
+                            let expected =
+                                OPPONENT_MAX_HP - PROJECTILE_DAMAGE - weapons::SEEKER_DAMAGE;
+                            assert_eq!(
+                                self.opponent.combat.hp, expected,
+                                "Smoke check failed: cannon and Seeker must both damage the opponent"
+                            );
+                        }
+                        if let Some(expected) =
+                            self.demo_action.as_deref().and_then(smoke_expected_damage)
+                        {
+                            let dealt = OPPONENT_MAX_HP - self.opponent.combat.hp;
+                            assert!(
+                                dealt >= expected,
+                                "Smoke weapon check failed: {:?}, dealt {dealt} damage, expected at least {expected}",
+                                self.demo_action
+                            );
+                        }
                     }
                 }
 
@@ -1022,6 +1589,31 @@ impl Game {
                     if *left == 0 {
                         log::info!("Smoke complete — exiting cleanly");
                         return Err(QuitEvent);
+                    }
+                }
+                if let Some(left) = self.screenshot_frames_left
+                    && let Some(action) = self.demo_action.clone()
+                {
+                    match action.as_str() {
+                        "seeker" if left == 26 => {
+                            self.arsenal.select(weapons::WeaponKind::Seeker);
+                            self.fire_projectile();
+                        }
+                        "shrapnel" if left == 22 => {
+                            self.arsenal.select(weapons::WeaponKind::Shrapnel);
+                            self.fire_projectile();
+                        }
+                        "wreck" if left == 40 => {
+                            self.apply_opponent_damage(OPPONENT_MAX_HP);
+                        }
+                        "prop" if left == 30 => {
+                            for idx in [0usize, 1, 4] {
+                                if idx < self.props.len() {
+                                    self.props[idx].smash(&mut self.engine, &mut self.vfx);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(left) = self.screenshot_frames_left.as_mut() {
@@ -1058,11 +1650,23 @@ impl Game {
             .engine
             .get_object_transform(self.opponent.handle, blade_engine::Prediction::LastKnown);
         let opponent_pos = glam::Vec3::from(opponent.position);
+        let pickups = self
+            .pickups
+            .iter()
+            .filter(|s| s.pickup.available())
+            .map(|s| hud::PickupBlip {
+                x: s.pickup.position[0],
+                z: s.pickup.position[2],
+                kind: s.pickup.kind,
+            })
+            .collect();
         hud::Frame {
             player_x: pos.x,
             player_z: pos.z,
             player_forward_x: forward.x,
             player_forward_z: forward.z,
+            player_hp: self.vehicle.combat.hp,
+            player_max_hp: combat::MAX_HP,
             opponent_alive: !self.opponent.combat.destroyed(),
             opponent_hp: self.opponent.combat.hp,
             opponent_max_hp: OPPONENT_MAX_HP,
@@ -1073,6 +1677,11 @@ impl Game {
             pad_z: CHARGE_PAD[2],
             landmark_x: 0.0,
             landmark_z: 16.5,
+            weapon: self.arsenal.selected,
+            weapon_ammo: self.arsenal.ammo(self.arsenal.selected),
+            seeker_ammo: self.arsenal.seeker_ammo,
+            shrapnel_ammo: self.arsenal.shrapnel_ammo,
+            pickups,
         }
     }
 
@@ -1234,14 +1843,23 @@ impl Game {
             let cc = self.screenshot_camera.as_ref().unwrap_or(&self.cam_config);
             let smooth_t = (-camera_dt * cc.speed * validity).exp();
             let smooth_quat = base_quat.lerp(self.last_camera_base_quat, smooth_t);
+            let (cam_anchor, extra_dist, extra_fov) = if self.screenshot_camera.is_some() {
+                (veh_isometry.position, 0.0, 0.0)
+            } else {
+                let anchor = self.spring_cam.step(veh_isometry.position, camera_dt);
+                let (lin, _) = self.engine.get_velocity(self.vehicle.body_handle);
+                let (d, f) = camera::speed_pullback(glam::Vec3::from(lin).length());
+                (anchor, d, f)
+            };
             let base = Isometry {
-                position: veh_isometry.position,
+                position: cam_anchor,
                 orientation: smooth_quat,
             };
             self.last_camera_base_quat = smooth_quat;
 
+            let dist = cc.distance + extra_dist;
             let source = glam::Vec3::from(cc.target)
-                + cc.distance
+                + dist
                     * glam::Vec3::new(
                         -cc.azimuth.sin() * cc.altitude.cos(),
                         cc.altitude.sin(),
@@ -1254,7 +1872,7 @@ impl Game {
             };
             blade_engine::FrameCamera {
                 transform: (base * local.inverse()).to_blade(),
-                fov_y: cc.fov,
+                fov_y: cc.fov + extra_fov,
             }
         };
 
@@ -1304,6 +1922,16 @@ impl winit::application::ApplicationHandler for App {
                 event_loop.exit();
             }
         }
+    }
+}
+
+/// Minimum damage expected from a smoke run that fires a selected weapon.
+fn smoke_expected_damage(action: &str) -> Option<f32> {
+    match action {
+        "seeker" => Some(weapons::SEEKER_DAMAGE),
+        "shrapnel" => Some(weapons::SHRAPNEL_PELLET_DAMAGE),
+        "cannon" => Some(PROJECTILE_DAMAGE),
+        _ => None,
     }
 }
 

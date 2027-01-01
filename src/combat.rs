@@ -24,6 +24,21 @@ impl Combat {
         }
     }
 
+    /// Only a restart brings a destroyed car back into play.
+    pub fn can_control(self) -> bool {
+        !self.destroyed()
+    }
+
+    pub fn control_input(self, input: f32) -> f32 {
+        if self.can_control() { input } else { 0.0 }
+    }
+
+    pub fn heal(&mut self, amount: f32) {
+        if self.can_control() && amount.is_finite() && amount > 0.0 {
+            self.hp = (self.hp + amount).min(MAX_HP);
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -32,6 +47,46 @@ impl Combat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroyed_car_locks_controls_and_only_reset_restores_them() {
+        let mut car = Combat::default();
+        car.damage(60.0);
+        assert!(car.can_control());
+        assert_eq!(car.control_input(100.0), 100.0);
+
+        car.damage(40.0);
+        assert!(!car.can_control());
+        assert_eq!(car.control_input(100.0), 0.0);
+        assert_eq!(car.control_input(-1.0), 0.0);
+
+        car.heal(35.0);
+        assert_eq!(car.hp, 0.0);
+        assert!(!car.can_control());
+
+        let mut arsenal = crate::weapons::Arsenal::default();
+        arsenal.select(crate::weapons::WeaponKind::Seeker);
+        let at = glam::Vec3::new(5.0, 1.0, 5.0);
+        for kind in [
+            crate::weapons::PickupKind::SeekerAmmo(3),
+            crate::weapons::PickupKind::ShrapnelAmmo(4),
+            crate::weapons::PickupKind::Repair(35.0),
+        ] {
+            let mut pickup = crate::weapons::ArenaPickup::new(at.into(), kind);
+            arsenal.seeker_ammo = 0;
+            arsenal.shrapnel_ammo = 0;
+            assert!(!pickup.collect_for(at, &mut arsenal, &mut car));
+            assert!(pickup.available());
+            assert_eq!(car.hp, 0.0);
+            assert_eq!(arsenal.seeker_ammo, 0);
+            assert_eq!(arsenal.shrapnel_ammo, 0);
+        }
+
+        car.reset();
+        assert!(car.can_control());
+        assert_eq!(car.hp, MAX_HP);
+        assert_eq!(car.control_input(100.0), 100.0);
+    }
 
     #[test]
     fn four_projectiles_destroy_the_target() {
@@ -94,13 +149,18 @@ impl ChargePad {
         }
     }
 
-    pub fn next_damage(&mut self) -> f32 {
+    pub fn next_multiplier(&mut self) -> f32 {
         if self.armed() {
             *self = Self::Spent;
-            PROJECTILE_DAMAGE * 2.0
+            2.0
         } else {
-            PROJECTILE_DAMAGE
+            1.0
         }
+    }
+
+    #[cfg(test)]
+    pub fn next_damage(&mut self) -> f32 {
+        PROJECTILE_DAMAGE * self.next_multiplier()
     }
 }
 
