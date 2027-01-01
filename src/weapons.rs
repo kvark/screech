@@ -225,14 +225,24 @@ impl ArenaPickup {
         }
     }
 
-    /// Collect this pickup only if the car is still alive.
+    /// Collect this pickup only if it benefits a living car.
     pub fn collect_for(
         &mut self,
         car_pos: glam::Vec3,
-        _arsenal: &mut Arsenal,
+        arsenal: &mut Arsenal,
         health: &mut crate::combat::Combat,
     ) -> bool {
-        health.can_control() && self.try_collect(car_pos)
+        if !health.can_control() {
+            return false;
+        }
+        let useful = match self.kind {
+            PickupKind::SeekerAmmo(n) => n > 0 && arsenal.seeker_ammo < SEEKER_MAX_AMMO,
+            PickupKind::ShrapnelAmmo(n) => n > 0 && arsenal.shrapnel_ammo < SHRAPNEL_MAX_AMMO,
+            PickupKind::Repair(hp) => {
+                hp.is_finite() && hp > 0.0 && health.hp < crate::combat::MAX_HP
+            }
+        };
+        useful && self.try_collect(car_pos)
     }
 
     /// Advance respawn cooldown. Returns true on the exact tick it becomes available again.
@@ -319,6 +329,40 @@ pub fn shrapnel_spread_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pickups_are_consumed_only_when_they_help() {
+        let at = glam::Vec3::new(5.0, 1.0, 5.0);
+        let mut arsenal = Arsenal {
+            selected: WeaponKind::Cannon,
+            seeker_ammo: SEEKER_MAX_AMMO,
+            shrapnel_ammo: SHRAPNEL_MAX_AMMO,
+        };
+        let mut health = crate::combat::Combat::default();
+        let mut seeker = ArenaPickup::new(at.into(), PickupKind::SeekerAmmo(3));
+        let mut shrapnel = ArenaPickup::new(at.into(), PickupKind::ShrapnelAmmo(4));
+        let mut repair = ArenaPickup::new(at.into(), PickupKind::Repair(35.0));
+
+        for p in [&mut seeker, &mut shrapnel, &mut repair] {
+            assert!(!p.collect_for(at, &mut arsenal, &mut health));
+            assert!(p.available());
+        }
+
+        arsenal.seeker_ammo -= 2;
+        assert!(seeker.collect_for(at, &mut arsenal, &mut health));
+        assert!(!seeker.available());
+        assert!(!shrapnel.collect_for(at, &mut arsenal, &mut health));
+        assert!(!repair.collect_for(at, &mut arsenal, &mut health));
+
+        arsenal.shrapnel_ammo -= 1;
+        assert!(shrapnel.collect_for(at, &mut arsenal, &mut health));
+        assert!(!shrapnel.available());
+        assert!(!repair.collect_for(at, &mut arsenal, &mut health));
+
+        health.damage(10.0);
+        assert!(repair.collect_for(at, &mut arsenal, &mut health));
+        assert!(!repair.available());
+    }
 
     #[test]
     fn arsenal_consumes_ammo_and_falls_back_to_cannon() {
