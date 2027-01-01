@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate Screech's original city blocks, street furniture and lamp list.
 
-Writes data/city-buildings.gltf (modular buildings that line the arena edge),
+Writes data/city-buildings.glb (modular buildings that line the arena edge),
 data/city-street.gltf (sidewalks, curbs, lamps, props), data/city-lamps.ron
 (lamp-head positions, used for the runtime lamp lights) and refreshes the
 generated prop colliders between the city-colliders markers in data/level.ron.
@@ -96,6 +96,7 @@ class Scene:
 
     def __init__(self, generator):
         self.generator = generator
+        self.skip_bottom_faces = False
         self.mats = {}
         self.frame = None
         self.colliders = []  # world cuboids (cx, cy, cz, hx, hy, hz) in plaza-local y
@@ -138,6 +139,9 @@ class Scene:
         for a in range(3):
             b, cc = (a + 1) % 3, (a + 2) % 3
             for sign in (1, -1):
+                if self.skip_bottom_faces and a == 1 and sign == -1:
+                    # Downward faces rest on the ground or are hidden below other geometry.
+                    continue
                 pts = []
                 for sb, sc in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
                     o = [0.0, 0.0, 0.0]
@@ -229,8 +233,22 @@ class Scene:
                         TEXCOORD_0=accessor([(0.0, 0.0)] * len(pos), "2f", "VEC2"),
                     ),
                 ))
-        doc["buffers"].append(dict(byteLength=len(blob), uri="data:application/octet-stream;base64," + base64.b64encode(blob).decode("ascii")))
-        dest.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
+        if dest.suffix == ".glb":
+            binary = bytearray(blob)
+            while len(binary) % 4:
+                binary.append(0)
+            doc["buffers"].append(dict(byteLength=len(binary)))
+            encoded = bytearray(json.dumps(doc, separators=(",", ":")).encode("utf-8"))
+            while len(encoded) % 4:
+                encoded.extend(b" ")
+            total = 12 + 8 + len(encoded) + 8 + len(binary)
+            out = bytearray(struct.pack("<4sII", b"glTF", 2, total))
+            out += struct.pack("<I4s", len(encoded), b"JSON") + encoded
+            out += struct.pack("<I4s", len(binary), b"BIN\x00") + binary
+            dest.write_bytes(out)
+        else:
+            doc["buffers"].append(dict(byteLength=len(blob), uri="data:application/octet-stream;base64," + base64.b64encode(blob).decode("ascii")))
+            dest.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
         print("wrote", dest, f"{tris} tris, {dest.stat().st_size // 1024} KB")
 
 
@@ -630,6 +648,7 @@ def build_row(S, rng, side, u_lo, u_hi, low, names, gap=None):
 def build():
     rng = random.Random(1966)
     B = Scene("Screech city buildings")
+    B.skip_bottom_faces = True
     setup_materials(B)
     names = list(NAMES)
     rng.shuffle(names)
@@ -649,7 +668,8 @@ def build():
             for u, w in rng.sample(towers, k=min(3, len(towers))):
                 pal = rng.choice(PALETTES)[0]
                 tower(B, rng, pal, u, max(6.0, w), rng.uniform(17.0, 25.0), name=rng.choice(NAMES))
-    B.write(DATA / "city-buildings.gltf")
+    B.write(DATA / "city-buildings.glb")
+    (DATA / "city-buildings.gltf").unlink(missing_ok=True)
 
     T = Scene("Screech city street")
     setup_materials(T)

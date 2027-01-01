@@ -175,6 +175,21 @@ mod tests {
     }
 
     #[test]
+    fn city_buildings_level_reference_is_a_binary_gltf() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let level = std::fs::read_to_string(root.join("data/level.ron")).unwrap();
+        assert!(level.contains("\"city-buildings.glb\""));
+        assert!(!level.contains("\"city-buildings.gltf\""));
+        let data = std::fs::read(root.join("data/city-buildings.glb")).unwrap();
+        assert_eq!(&data[..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(data[4..8].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize,
+            data.len()
+        );
+    }
+
+    #[test]
     fn default_props_keep_center_fire_lane_clear() {
         for p in default_arena_props() {
             let in_center_lane =

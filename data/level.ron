@@ -31,7 +31,7 @@
             ),
             (
                 // City blocks lining the arena edge and the street furniture.
-                model: "city-buildings.gltf",
+                model: "city-buildings.glb",
                 pos: (0, 1.02, 0),
             ),
             (
